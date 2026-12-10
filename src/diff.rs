@@ -188,8 +188,7 @@ enum Item<'a> {
 struct Segment {
     header: String,
     lines: Vec<String>,
-    /// First old/new line number covered by this segment.
-    old_s: usize,
+    /// First new-side line number covered by this segment.
     new_s: usize,
 }
 
@@ -234,7 +233,6 @@ fn build_segment(items: &[Item], id: usize) -> Segment {
             fmt_range(new_s, new_len)
         ),
         lines,
-        old_s,
         new_s,
     }
 }
@@ -345,33 +343,25 @@ fn colorize(line: &str) -> Line<'static> {
     }
 }
 
-/// Renders a segment for the plain (non-delta) view with an
-/// `old new │` line-number gutter.
+/// Renders a segment for the plain (non-delta) view with a gutter holding the
+/// line number in the new file. Removed lines are no longer in the file, so
+/// their gutter is blank.
 fn number_segment(seg: &Segment, width: usize) -> Vec<Line<'static>> {
     let gutter_style = Style::default().fg(Color::DarkGray);
-    let fmt = |n: Option<usize>| match n {
-        Some(n) => format!("{n:>width$}"),
-        None => " ".repeat(width),
-    };
-    let (mut old, mut new) = (seg.old_s, seg.new_s);
+    let mut new = seg.new_s;
     seg.lines
         .iter()
         .map(|l| {
-            let (o, n) = match l.as_bytes().first() {
-                Some(b'+') => (None, Some(new)),
-                Some(b'-') => (Some(old), None),
-                Some(b'\\') => (None, None),
-                _ => (Some(old), Some(new)),
+            let number = match l.as_bytes().first() {
+                Some(b'-') | Some(b'\\') => " ".repeat(width),
+                _ => {
+                    new += 1;
+                    format!("{:>width$}", new - 1)
+                }
             };
-            if o.is_some() {
-                old += 1;
-            }
-            if n.is_some() {
-                new += 1;
-            }
             let mut line = colorize(l);
-            let gutter = Span::styled(format!("{} {} │", fmt(o), fmt(n)), gutter_style);
-            line.spans.insert(0, gutter);
+            line.spans
+                .insert(0, Span::styled(format!("{number} │"), gutter_style));
             line
         })
         .collect()
@@ -381,7 +371,7 @@ fn number_segment(seg: &Segment, width: usize) -> Vec<Line<'static>> {
 fn number_width(segments: &[Segment]) -> usize {
     let max = segments
         .iter()
-        .map(|s| s.old_s.max(s.new_s) + s.lines.len())
+        .map(|s| s.new_s + s.lines.len())
         .max()
         .unwrap_or(1);
     max.to_string().len()
@@ -605,11 +595,11 @@ mod tests {
         assert_eq!(
             texts,
             vec![
-                " 8  8 │ line 8",
-                " 9    │-line 9",
-                "    9 │+nine",
-                "   10 │+nine b",
-                "10 11 │ line 10",
+                " 8 │ line 8",
+                "   │-line 9",
+                " 9 │+nine",
+                "10 │+nine b",
+                "11 │ line 10",
             ]
         );
     }
