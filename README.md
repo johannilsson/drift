@@ -27,6 +27,7 @@ drift
 | `k` / `↑` | move up |
 | `Enter` | open diff for selected file |
 | `e` | open file in `$EDITOR` |
+| `a` | stage the selected file (`git add`) |
 | `q` / `Ctrl+c` | quit |
 
 ### Diff view
