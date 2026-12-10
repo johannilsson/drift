@@ -188,6 +188,9 @@ enum Item<'a> {
 struct Segment {
     header: String,
     lines: Vec<String>,
+    /// First old/new line number covered by this segment.
+    old_s: usize,
+    new_s: usize,
 }
 
 fn fmt_range(start: usize, len: usize) -> String {
@@ -231,6 +234,8 @@ fn build_segment(items: &[Item], id: usize) -> Segment {
             fmt_range(new_s, new_len)
         ),
         lines,
+        old_s,
+        new_s,
     }
 }
 
@@ -340,6 +345,48 @@ fn colorize(line: &str) -> Line<'static> {
     }
 }
 
+/// Renders a segment for the plain (non-delta) view with an
+/// `old new │` line-number gutter.
+fn number_segment(seg: &Segment, width: usize) -> Vec<Line<'static>> {
+    let gutter_style = Style::default().fg(Color::DarkGray);
+    let fmt = |n: Option<usize>| match n {
+        Some(n) => format!("{n:>width$}"),
+        None => " ".repeat(width),
+    };
+    let (mut old, mut new) = (seg.old_s, seg.new_s);
+    seg.lines
+        .iter()
+        .map(|l| {
+            let (o, n) = match l.as_bytes().first() {
+                Some(b'+') => (None, Some(new)),
+                Some(b'-') => (Some(old), None),
+                Some(b'\\') => (None, None),
+                _ => (Some(old), Some(new)),
+            };
+            if o.is_some() {
+                old += 1;
+            }
+            if n.is_some() {
+                new += 1;
+            }
+            let mut line = colorize(l);
+            let gutter = Span::styled(format!("{} {} │", fmt(o), fmt(n)), gutter_style);
+            line.spans.insert(0, gutter);
+            line
+        })
+        .collect()
+}
+
+/// Gutter width that fits every line number in `segments`.
+fn number_width(segments: &[Segment]) -> usize {
+    let max = segments
+        .iter()
+        .map(|s| s.old_s.max(s.new_s) + s.lines.len())
+        .max()
+        .unwrap_or(1);
+    max.to_string().len()
+}
+
 fn run_delta(input: &str) -> Option<Vec<Line<'static>>> {
     use std::io::Write;
     use std::process::Stdio;
@@ -433,8 +480,9 @@ pub fn render(
         }
         None => {
             preamble = header.iter().map(|l| colorize(l)).collect();
+            let width = number_width(&segments);
             for (i, s) in segments.iter().enumerate() {
-                seg_lines[i] = s.lines.iter().map(|l| colorize(l)).collect();
+                seg_lines[i] = number_segment(s, width);
             }
         }
     }
@@ -542,6 +590,28 @@ mod tests {
         let (segs, _) = layout(&hunks, &c, &rev);
         assert_eq!(segs[0].header, format!("@@ -8,23 +8,25 @@ {SENTINEL}0"));
         assert_eq!(segs[0].lines.last().unwrap(), " line 30");
+    }
+
+    #[test]
+    fn plain_view_line_numbers() {
+        let raw = "@@ -8,6 +8,7 @@\n line 8\n-line 9\n+nine\n+nine b\n line 10\n";
+        let (_, hunks) = parse_diff(raw);
+        let (segs, _) = layout(&hunks, &content(20), &BTreeSet::new());
+        let width = number_width(&segs);
+        let texts: Vec<String> = number_segment(&segs[0], width)
+            .iter()
+            .map(line_text)
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                " 8  8 │ line 8",
+                " 9    │-line 9",
+                "    9 │+nine",
+                "   10 │+nine b",
+                "10 11 │ line 10",
+            ]
+        );
     }
 
     #[test]
