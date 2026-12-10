@@ -110,6 +110,8 @@ struct App {
     expansions: HashMap<(String, bool), BTreeSet<usize>>,
     diff_viewport_height: usize,
     use_delta: bool,
+    /// Set when the file watcher could not start, so changes won't auto-refresh.
+    watch_error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -166,7 +168,7 @@ fn status_char(status: &FileStatus) -> &'static str {
     }
 }
 
-fn build_title(branch: &str, state: &GitState) -> Line<'static> {
+fn build_title(branch: &str, state: &GitState, watch_error: Option<&str>) -> Line<'static> {
     let mut spans = vec![
         Span::raw(" drift  "),
         Span::styled(
@@ -206,6 +208,13 @@ fn build_title(branch: &str, state: &GitState) -> Line<'static> {
         }
     } else {
         spans.push(Span::raw(" "));
+    }
+
+    if let Some(err) = watch_error {
+        spans.push(Span::styled(
+            format!(" auto-refresh off: {err} "),
+            Style::default().fg(Color::Red),
+        ));
     }
 
     Line::from(spans)
@@ -437,8 +446,12 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
 
         match app.view {
             AppView::List => {
-                let title_para = Paragraph::new(build_title(&app.branch, &app.git_state))
-                    .style(Style::default().bg(TITLE_BG));
+                let title_para = Paragraph::new(build_title(
+                    &app.branch,
+                    &app.git_state,
+                    app.watch_error.as_deref(),
+                ))
+                .style(Style::default().bg(TITLE_BG));
                 frame.render_widget(title_para, chunks[0]);
 
                 let items = build_list_items(&app.git_state);
@@ -577,7 +590,7 @@ fn main() -> io::Result<()> {
             std::process::exit(1);
         });
 
-    let git_dir = run_git(&["rev-parse", "--git-dir"]).map(|s| s.trim().to_string());
+    let git_dir = run_git(&["rev-parse", "--absolute-git-dir"]).map(|s| s.trim().to_string());
 
     let _ = std::env::set_current_dir(&repo_root);
 
@@ -603,6 +616,7 @@ fn main() -> io::Result<()> {
         expansions: HashMap::new(),
         diff_viewport_height: 24,
         use_delta,
+        watch_error: None,
     };
 
     // FS watcher sends on a channel; key events are polled directly in the main loop
@@ -624,18 +638,20 @@ fn main() -> io::Result<()> {
         })
         .expect("failed to create watcher");
 
-    watcher
-        .watch(Path::new(&repo_root), RecursiveMode::Recursive)
-        .unwrap_or_else(|e| eprintln!("watcher error: {e}"));
+    // Writing to stderr would draw over the TUI, so report failures in the title bar.
+    // On macOS this fails when fseventsd has reached its system-wide client limit.
+    if let Err(e) = watcher.watch(Path::new(&repo_root), RecursiveMode::Recursive) {
+        app.watch_error = Some(e.to_string());
+    }
 
     // For worktrees the gitdir lives outside the repo root (e.g. .git/worktrees/<name>
     // inside the main repo), so watch it separately to catch HEAD changes there too.
     if let Some(ref gd) = git_dir {
         let gd_path = Path::new(gd);
         if !gd_path.starts_with(&repo_root) {
-            watcher
-                .watch(gd_path, RecursiveMode::Recursive)
-                .unwrap_or_else(|e| eprintln!("watcher error (git-dir): {e}"));
+            if let Err(e) = watcher.watch(gd_path, RecursiveMode::Recursive) {
+                app.watch_error.get_or_insert_with(|| e.to_string());
+            }
         }
     }
 
