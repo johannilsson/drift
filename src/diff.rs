@@ -11,9 +11,13 @@
 
 use std::collections::BTreeSet;
 use std::process::Command;
+use std::sync::OnceLock;
 
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use syntect::easy::HighlightLines;
+use syntect::highlighting::{FontStyle, Theme, ThemeSet};
+use syntect::parsing::{SyntaxReference, SyntaxSet};
 
 /// Number of lines revealed by one expand step.
 pub const EXPAND_STEP: usize = 20;
@@ -343,26 +347,118 @@ fn colorize(line: &str) -> Line<'static> {
     }
 }
 
-/// Renders a segment for the plain (non-delta) view with a gutter holding the
-/// line number in the new file. Removed lines are no longer in the file, so
-/// their gutter is blank.
-fn number_segment(seg: &Segment, width: usize) -> Vec<Line<'static>> {
+const ADD_BG: Color = Color::Rgb(0, 40, 0);
+const DEL_BG: Color = Color::Rgb(63, 0, 1);
+
+fn syntax_set() -> &'static SyntaxSet {
+    static SET: OnceLock<SyntaxSet> = OnceLock::new();
+    SET.get_or_init(SyntaxSet::load_defaults_newlines)
+}
+
+fn theme() -> &'static Theme {
+    static THEME: OnceLock<Theme> = OnceLock::new();
+    THEME.get_or_init(|| {
+        let mut themes = ThemeSet::load_defaults().themes;
+        themes
+            .remove("base16-ocean.dark")
+            .unwrap_or_else(|| themes.into_values().next().unwrap_or_default())
+    })
+}
+
+/// Picks a syntax by file extension (or full name, e.g. `Makefile`).
+fn syntax_for(path: &str) -> &'static SyntaxReference {
+    let ss = syntax_set();
+    let p = std::path::Path::new(path);
+    p.extension()
+        .and_then(|e| ss.find_syntax_by_extension(&e.to_string_lossy()))
+        .or_else(|| {
+            p.file_name()
+                .and_then(|n| ss.find_syntax_by_extension(&n.to_string_lossy()))
+        })
+        .unwrap_or_else(|| ss.find_syntax_plain_text())
+}
+
+/// Syntax-highlights one line of code into spans, with an optional background.
+fn highlight(hl: &mut HighlightLines, code: &str, bg: Option<Color>) -> Vec<Span<'static>> {
+    let with_nl = format!("{code}\n");
+    let Ok(regions) = hl.highlight_line(&with_nl, syntax_set()) else {
+        return vec![Span::raw(code.to_string())];
+    };
+    regions
+        .into_iter()
+        .filter_map(|(style, text)| {
+            let text = text.trim_end_matches('\n');
+            if text.is_empty() {
+                return None;
+            }
+            let fg = style.foreground;
+            let mut st = Style::default().fg(Color::Rgb(fg.r, fg.g, fg.b));
+            if let Some(bg) = bg {
+                st = st.bg(bg);
+            }
+            if style.font_style.contains(FontStyle::BOLD) {
+                st = st.add_modifier(Modifier::BOLD);
+            }
+            if style.font_style.contains(FontStyle::ITALIC) {
+                st = st.add_modifier(Modifier::ITALIC);
+            }
+            Some(Span::styled(text.to_string(), st))
+        })
+        .collect()
+}
+
+/// Renders a segment for the plain (non-delta) view: a gutter holding the line
+/// number in the new file (blank for removed lines), then syntax-highlighted
+/// code. Like delta, old and new sides keep separate highlighter state so
+/// multi-line constructs stay correct on both.
+fn number_segment(seg: &Segment, width: usize, syntax: &SyntaxReference) -> Vec<Line<'static>> {
     let gutter_style = Style::default().fg(Color::DarkGray);
+    let mut old_hl = HighlightLines::new(syntax, theme());
+    let mut new_hl = HighlightLines::new(syntax, theme());
     let mut new = seg.new_s;
     seg.lines
         .iter()
         .map(|l| {
-            let number = match l.as_bytes().first() {
-                Some(b'-') | Some(b'\\') => " ".repeat(width),
+            let (prefix, code) = l.split_at(l.chars().next().map_or(0, char::len_utf8));
+            let (number, prefix_style, body) = match prefix {
+                "+" => (
+                    Some(new),
+                    Style::default().fg(Color::Green).bg(ADD_BG),
+                    highlight(&mut new_hl, code, Some(ADD_BG)),
+                ),
+                "-" => (
+                    None,
+                    Style::default().fg(Color::Red).bg(DEL_BG),
+                    highlight(&mut old_hl, code, Some(DEL_BG)),
+                ),
+                "\\" => (
+                    None,
+                    gutter_style,
+                    vec![Span::styled(code.to_string(), gutter_style)],
+                ),
                 _ => {
-                    new += 1;
-                    format!("{:>width$}", new - 1)
+                    // Context: advance both sides, show the new side's colors.
+                    highlight(&mut old_hl, code, None);
+                    (
+                        Some(new),
+                        Style::default(),
+                        highlight(&mut new_hl, code, None),
+                    )
                 }
             };
-            let mut line = colorize(l);
-            line.spans
-                .insert(0, Span::styled(format!("{number} │"), gutter_style));
-            line
+            let number = match number {
+                Some(n) => {
+                    new += 1;
+                    format!("{n:>width$}")
+                }
+                None => " ".repeat(width),
+            };
+            let mut spans = vec![
+                Span::styled(format!("{number} │"), gutter_style),
+                Span::styled(prefix.to_string(), prefix_style),
+            ];
+            spans.extend(body);
+            Line::from(spans)
         })
         .collect()
 }
@@ -472,7 +568,7 @@ pub fn render(
             preamble = header.iter().map(|l| colorize(l)).collect();
             let width = number_width(&segments);
             for (i, s) in segments.iter().enumerate() {
-                seg_lines[i] = number_segment(s, width);
+                seg_lines[i] = number_segment(s, width, syntax_for(path));
             }
         }
     }
@@ -588,10 +684,11 @@ mod tests {
         let (_, hunks) = parse_diff(raw);
         let (segs, _) = layout(&hunks, &content(20), &BTreeSet::new());
         let width = number_width(&segs);
-        let texts: Vec<String> = number_segment(&segs[0], width)
-            .iter()
-            .map(line_text)
-            .collect();
+        let texts: Vec<String> =
+            number_segment(&segs[0], width, syntax_set().find_syntax_plain_text())
+                .iter()
+                .map(line_text)
+                .collect();
         assert_eq!(
             texts,
             vec![
@@ -601,6 +698,18 @@ mod tests {
                 "10 │+nine b",
                 "11 │ line 10",
             ]
+        );
+    }
+
+    #[test]
+    fn plain_view_highlights_by_file_type() {
+        let mut hl = HighlightLines::new(syntax_for("src/main.rs"), theme());
+        let spans = highlight(&mut hl, "let x = \"hi\";", None);
+        let colors: BTreeSet<String> = spans.iter().map(|s| format!("{:?}", s.style.fg)).collect();
+        assert!(colors.len() > 1, "expected several colors, got {colors:?}");
+        assert_eq!(
+            spans.iter().map(|s| s.content.as_ref()).collect::<String>(),
+            "let x = \"hi\";"
         );
     }
 
