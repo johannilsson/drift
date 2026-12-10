@@ -78,8 +78,14 @@ impl GitState {
         self.all_files().into_iter().nth(idx)
     }
 
-    fn find_index(&self, path: &str) -> Option<usize> {
-        self.all_files().into_iter().position(|f| f.path == path)
+    /// Finds the entry for `path` in the given section, or failing that in any
+    /// section (a file that was just staged moves from Unstaged to Staged).
+    fn find_index(&self, path: &str, staged: bool) -> Option<usize> {
+        let files = self.all_files();
+        files
+            .iter()
+            .position(|f| f.path == path && f.staged == staged)
+            .or_else(|| files.iter().position(|f| f.path == path))
     }
 }
 
@@ -241,7 +247,8 @@ fn render_diff(app: &App, file: &ChangedFile) -> Vec<diff::DiffRow> {
         .expansions
         .get(&(file.path.clone(), file.staged))
         .unwrap_or(&empty);
-    diff::render(&file.path, file.staged, app.use_delta, revealed)
+    let untracked = file.status == FileStatus::Untracked;
+    diff::render(&file.path, file.staged, untracked, app.use_delta, revealed)
 }
 
 // ---------------------------------------------------------------------------
@@ -799,6 +806,16 @@ fn main() -> io::Result<()> {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The file row closest to `row`, preferring rows above it.
+fn nearest_file_row(state: &GitState, row: usize) -> Option<usize> {
+    let last = visual_len(state).saturating_sub(1);
+    let row = row.min(last);
+    (0..=row)
+        .rev()
+        .chain(row + 1..=last)
+        .find(|&vi| visual_to_file_index(state, vi).is_some())
+}
+
 fn first_file_visual(state: &GitState) -> Option<usize> {
     if state.staged.is_empty() && state.unstaged.is_empty() && state.untracked.is_empty() {
         return None;
@@ -808,22 +825,30 @@ fn first_file_visual(state: &GitState) -> Option<usize> {
 }
 
 fn refresh_state(app: &mut App) {
-    let current_path = app
-        .list_state
-        .selected()
-        .and_then(|vi| visual_to_file_index(&app.git_state, vi))
-        .and_then(|fi| app.git_state.file_at_index(fi))
-        .map(|f| f.path.clone());
+    let current = selected_file(app).map(|f| (f.path.clone(), f.staged));
+    let previous_row = app.list_state.selected();
 
     app.git_state = fetch_git_state();
     app.branch = fetch_branch();
 
-    // Keep cursor on same file if still present
-    if let Some(path) = current_path
-        && let Some(fi) = app.git_state.find_index(&path)
-    {
-        let vi = file_to_visual_index(&app.git_state, fi);
-        app.list_state.select(Some(vi));
+    // Keep the cursor on the same file (same section if possible).
+    let found = current
+        .as_ref()
+        .and_then(|(path, staged)| app.git_state.find_index(path, *staged));
+    match found {
+        Some(fi) => {
+            let vi = file_to_visual_index(&app.git_state, fi);
+            app.list_state.select(Some(vi));
+        }
+        None => {
+            // The file is gone: select the nearest remaining file, and leave a
+            // diff that no longer exists.
+            app.list_state
+                .select(nearest_file_row(&app.git_state, previous_row.unwrap_or(0)));
+            if current.is_some() {
+                app.view = AppView::List;
+            }
+        }
     }
 
     // Refresh diff content if in diff view
@@ -889,8 +914,6 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
             // Page moves shift both cursor and viewport, like a pager.
-            let page = page_diff;
-
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
                     app.view = AppView::List;
@@ -903,12 +926,12 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
                     app.diff_cursor = (app.diff_cursor + 1).min(last);
                 }
 
-                KeyCode::Char('u') if ctrl => page(app, -(half as isize)),
-                KeyCode::Char('d') if ctrl => page(app, half as isize),
-                KeyCode::Char('b') if ctrl => page(app, -(full as isize)),
-                KeyCode::Char('f') if ctrl => page(app, full as isize),
-                KeyCode::PageUp => page(app, -(full as isize)),
-                KeyCode::PageDown => page(app, full as isize),
+                KeyCode::Char('u') if ctrl => page_diff(app, -(half as isize)),
+                KeyCode::Char('d') if ctrl => page_diff(app, half as isize),
+                KeyCode::Char('b') if ctrl => page_diff(app, -(full as isize)),
+                KeyCode::Char('f') if ctrl => page_diff(app, full as isize),
+                KeyCode::PageUp => page_diff(app, -(full as isize)),
+                KeyCode::PageDown => page_diff(app, full as isize),
 
                 KeyCode::Char('g') => app.diff_cursor = 0,
                 KeyCode::Char('G') => app.diff_cursor = last,
@@ -1114,4 +1137,48 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> KeyAction {
         },
     }
     KeyAction::None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, staged: bool) -> ChangedFile {
+        ChangedFile {
+            path: path.to_string(),
+            status: FileStatus::Modified,
+            staged,
+            added: 0,
+            removed: 0,
+        }
+    }
+
+    #[test]
+    fn find_index_prefers_same_section() {
+        // a.rs is partially staged: it appears in both sections.
+        let state = GitState {
+            staged: vec![file("a.rs", true)],
+            unstaged: vec![file("b.rs", false), file("a.rs", false)],
+            untracked: vec![],
+        };
+        assert_eq!(state.find_index("a.rs", false), Some(2));
+        assert_eq!(state.find_index("a.rs", true), Some(0));
+        // Fully staged since: falls back to the other section.
+        assert_eq!(state.find_index("b.rs", true), Some(1));
+        assert_eq!(state.find_index("gone.rs", false), None);
+    }
+
+    #[test]
+    fn nearest_file_row_skips_headers() {
+        // Rows: 0 Staged, 1 s.rs, 2 Unstaged, 3 u.rs
+        let state = GitState {
+            staged: vec![file("s.rs", true)],
+            unstaged: vec![file("u.rs", false)],
+            untracked: vec![],
+        };
+        assert_eq!(nearest_file_row(&state, 4), Some(3));
+        assert_eq!(nearest_file_row(&state, 2), Some(1));
+        assert_eq!(nearest_file_row(&state, 0), Some(1));
+        assert_eq!(nearest_file_row(&GitState::default(), 3), None);
+    }
 }

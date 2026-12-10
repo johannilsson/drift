@@ -501,19 +501,37 @@ fn line_text(line: &Line) -> String {
     line.spans.iter().map(|s| s.content.as_ref()).collect()
 }
 
+/// Raw unified diff for one file. Untracked files are diffed against
+/// `/dev/null` so their whole content shows as added.
+///
+/// `--no-color` and `--no-ext-diff` keep the output parseable whatever the
+/// user's git config says (`color.ui = always`, `diff.external`).
+fn git_diff(path: &str, staged: bool, untracked: bool) -> String {
+    let mut cmd = Command::new("git");
+    cmd.args(["diff", "--no-color", "--no-ext-diff"]);
+    if untracked {
+        cmd.args(["--no-index", "--", "/dev/null", path]);
+    } else {
+        if staged {
+            cmd.arg("--cached");
+        }
+        cmd.args(["--", path]);
+    }
+    // `--no-index` exits with 1 when the files differ, so use stdout regardless.
+    cmd.output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
 /// Renders a file's diff with the given new-side lines revealed.
 pub fn render(
     path: &str,
     staged: bool,
+    untracked: bool,
     use_delta: bool,
     revealed: &BTreeSet<usize>,
 ) -> Vec<DiffRow> {
-    let args: Vec<&str> = if staged {
-        vec!["diff", "--cached", "--", path]
-    } else {
-        vec!["diff", "--", path]
-    };
-    let raw = crate::run_git(&args).unwrap_or_default();
+    let raw = git_diff(path, staged, untracked);
     let (header, hunks) = parse_diff(&raw);
 
     // Nothing to expand (binary, mode change, empty): show it as-is.
