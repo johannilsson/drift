@@ -33,8 +33,13 @@ drift
 
 | Key | Action |
 |-----|--------|
-| `j` / `↓` | line down |
-| `k` / `↑` | line up |
+| `j` / `↓` | cursor down |
+| `k` / `↑` | cursor up |
+| `]` / `[` | jump to next/previous collapsed region |
+| `J` | on a collapsed region: show 20 more lines below the hunk above |
+| `K` | on a collapsed region: show 20 more lines above the hunk below |
+| `Enter` / `Space` | on a collapsed region: show all of it |
+| `x` | collapse everything back to the default context |
 | `Ctrl+d` / `Ctrl+u` | half page down/up |
 | `Ctrl+f` / `Ctrl+b` | full page down/up |
 | `PageDown` / `PageUp` | full page down/up |
@@ -42,6 +47,8 @@ drift
 | `G` | bottom |
 | `e` | open file in `$EDITOR` |
 | `Esc` / `q` | back to list |
+
+Unchanged regions between hunks show as `⋯ N unchanged lines ⋯` rows. Expanded lines are remembered per file while drift runs, and are kept (best-effort, by line number) when the file changes on disk.
 
 ## Editor
 
