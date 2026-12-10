@@ -26,6 +26,7 @@ use ratatui::widgets::{
 };
 
 mod status;
+mod watch;
 use status::fetch_git_state;
 
 // ---------------------------------------------------------------------------
@@ -606,11 +607,15 @@ fn main() -> io::Result<()> {
 
     // FS watcher sends on a channel; key events are polled directly in the main loop
     let (fs_tx, fs_rx) = mpsc::channel::<()>();
+    let ignore = std::sync::Arc::new(watch::IgnoreFilter::new(Path::new(&repo_root)));
+    let watcher_ignore = ignore.clone();
     let mut watcher: RecommendedWatcher =
         notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
                 match ev.kind {
-                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                        if watcher_ignore.is_relevant(&ev.paths) =>
+                    {
                         let _ = fs_tx.send(());
                     }
                     _ => {}
@@ -649,6 +654,8 @@ fn main() -> io::Result<()> {
         if pending_refresh && last_refresh.elapsed() > Duration::from_millis(300) {
             pending_refresh = false;
             last_refresh = std::time::Instant::now();
+            // .gitignore may have changed, or a new ignored directory appeared.
+            ignore.reload();
             refresh_state(&mut app);
             draw(&mut terminal, &mut app)?;
         }
