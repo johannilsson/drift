@@ -492,9 +492,6 @@ fn gap_line(lo: usize, hi: usize, context: &str, selected: bool) -> Line<'static
         format!("  ⋯ {n} unchanged {noun} ({lo}–{}) ⋯", hi - 1),
         dim,
     )];
-    if !context.is_empty() {
-        spans.push(Span::styled(format!("  {context}"), dim));
-    }
     if selected {
         let key = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
         if n > diff::EXPAND_STEP {
@@ -508,6 +505,10 @@ fn gap_line(lo: usize, hi: usize, context: &str, selected: bool) -> Line<'static
             spans.push(Span::styled("    ⏎", key));
             spans.push(Span::styled(" expand", dim));
         }
+    }
+    // Function context goes last so a long signature never pushes the hints off-screen.
+    if !context.is_empty() {
+        spans.push(Span::styled(format!("    {context}"), dim));
     }
     let bg = if selected { CURSOR_BG } else { GAP_BG };
     Line::from(spans).style(Style::default().bg(bg))
