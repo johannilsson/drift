@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>drift - watch your git repo change</title>
+</head>
+<body bgcolor="#c0c0c0" text="#000000" link="#0000ee" vlink="#551a8b">
+
+<center>
+<h1>drift</h1>
+<p><i>a terminal program for watching your git repository change in real time</i></p>
+</center>
+
+<hr>
+
+<h2>What is it?</h2>
+
+<p>
+drift is a small TUI that sits in a terminal next to your editor (or your AI coding
+tool) and shows you which files changed, as they change. Pick a file to see its diff.
+That's it.
+</p>
+
+<table border="2" cellpadding="8" cellspacing="0" bgcolor="#000000">
+<tr><td>
+<pre><font color="#c0c0c0"> drift  <font color="#00ffff"><b>main</b></font>  <font color="#00ff00">+1</font> <font color="#ffff00">!2</font> <font color="#ff00ff">?1</font>
+<font color="#00ff00"><b>── Staged</b></font>
+<font color="#00ff00"> A </font>src/status.rs<font color="#808080">  +144 -0</font>
+<font color="#ffff00"><b>── Unstaged</b></font>
+<font color="#ffff00"> M </font>src/main.rs<font color="#808080">  +12 -3</font>
+<font color="#ffff00"> M </font>README.md<font color="#808080">  +4 -1</font>
+<font color="#ff00ff"><b>── Untracked</b></font>
+<font color="#ff00ff"> ? </font>docs/index.html</font></pre>
+</td></tr>
+</table>
+
+<h2>Get it</h2>
+
+<p>You need <a href="https://www.rust-lang.org/">Rust</a>. Then:</p>
+
+<pre>
+git clone https://github.com/johannilsson/drift
+cd drift
+cargo install --path .
+</pre>
+
+<p>Run it from inside any git repository:</p>
+
+<pre>
+drift
+</pre>
+
+<h2>Keys</h2>
+
+<table border="1" cellpadding="4" cellspacing="0">
+<tr bgcolor="#808080"><th>Key</th><th>List view</th><th>Diff view</th></tr>
+<tr><td><tt>j</tt> / <tt>k</tt></td><td>move down / up</td><td>cursor down / up</td></tr>
+<tr><td><tt>Enter</tt></td><td>open diff</td><td>expand hidden lines</td></tr>
+<tr><td><tt>e</tt></td><td>open file in <tt>$EDITOR</tt></td><td>open file in <tt>$EDITOR</tt></td></tr>
+<tr><td><tt>g</tt> / <tt>G</tt></td><td>&nbsp;</td><td>top / bottom</td></tr>
+<tr><td><tt>q</tt></td><td>quit</td><td>back to list</td></tr>
+</table>
+
+<p>The full list is in the <a href="https://github.com/johannilsson/drift#keys">README</a>.</p>
+
+<hr>
+
+<p>
+[ <a href="https://github.com/johannilsson/drift">source code</a> ]
+[ <a href="https://github.com/johannilsson/drift/issues">report a bug</a> ]
+</p>
+
+<p><small>This page is best viewed in any browser. No JavaScript, no cookies, no tracking.</small></p>
+
+</body>
+</html>
