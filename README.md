@@ -33,8 +33,13 @@ drift
 
 | Key | Action |
 |-----|--------|
-| `j` / `↓` | line down |
-| `k` / `↑` | line up |
+| `j` / `↓` | cursor down |
+| `k` / `↑` | cursor up |
+| `]` / `[` | jump to next/previous expand bar |
+| `Enter` / `Space` | on an expand bar: show 20 more lines in the bar's direction (↓ / ↑) |
+| `a` | on an expand bar: show the whole hidden region |
+| `J` / `K` | on an expand bar: show 20 more lines down / up |
+| `x` | collapse everything back to the default context |
 | `Ctrl+d` / `Ctrl+u` | half page down/up |
 | `Ctrl+f` / `Ctrl+b` | full page down/up |
 | `PageDown` / `PageUp` | full page down/up |
@@ -42,6 +47,18 @@ drift
 | `G` | bottom |
 | `e` | open file in `$EDITOR` |
 | `Esc` / `q` | back to list |
+
+Unchanged regions between hunks show as expand bars: a `↓` bar under the hunk above and a `↑` bar over the hunk below (a single `⋯` bar when 20 lines or fewer are hidden). Expanded lines are remembered per file while drift runs, and are kept (best-effort, by line number) when the file changes on disk.
+
+### Mouse
+
+| Action | Effect |
+|--------|--------|
+| wheel | list: move selection · diff: scroll 3 lines |
+| click (list) | select a file; click the selected file to open its diff |
+| click (diff) | move the cursor; clicking an expand bar expands it |
+
+drift captures the mouse, so to select text with it hold `Shift` while dragging (`Option` in iTerm2 and Terminal.app).
 
 ## Editor
 
