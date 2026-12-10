@@ -22,6 +22,26 @@ pub const EXPAND_STEP: usize = 20;
 /// in delta's output and replaced by a gap row (or dropped).
 const SENTINEL: &str = "DRIFT-SEG-7f3a-";
 
+/// Which way a gap bar expands. A large gap between two hunks gets two bars: a
+/// `Down` bar under the hunk above and an `Up` bar over the hunk below.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Bar {
+    Down,
+    Up,
+    /// Small gap: one bar that reveals everything.
+    Single,
+}
+
+impl Bar {
+    pub fn default_dir(self) -> ExpandDir {
+        match self {
+            Bar::Down => ExpandDir::Down,
+            Bar::Up => ExpandDir::Up,
+            Bar::Single => ExpandDir::All,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DiffRow {
     Line(Line<'static>),
@@ -30,6 +50,7 @@ pub enum DiffRow {
         lo: usize,
         hi: usize,
         context: String,
+        bar: Bar,
     },
 }
 
@@ -40,6 +61,37 @@ impl DiffRow {
             DiffRow::Line(_) => None,
         }
     }
+
+    pub fn bar(&self) -> Option<Bar> {
+        match self {
+            DiffRow::Gap { bar, .. } => Some(*bar),
+            DiffRow::Line(_) => None,
+        }
+    }
+}
+
+/// Bars for one hidden run `[lo, hi)` in a file of `n` lines.
+fn gap_rows(lo: usize, hi: usize, context: String, n: usize) -> Vec<DiffRow> {
+    let at_top = lo == 1;
+    let at_bottom = hi == n + 1;
+    let row = |bar: Bar, context: String| DiffRow::Gap {
+        lo,
+        hi,
+        context,
+        bar,
+    };
+    if hi - lo <= EXPAND_STEP || (at_top && at_bottom) {
+        return vec![row(Bar::Single, context)];
+    }
+    let mut rows = Vec::new();
+    if !at_top {
+        // Sits under the hunk above; the context belongs to the hunk below.
+        rows.push(row(Bar::Down, String::new()));
+    }
+    if !at_bottom {
+        rows.push(row(Bar::Up, context));
+    }
+    rows
 }
 
 #[derive(Debug, Clone)]
@@ -395,7 +447,7 @@ pub fn render(
                     .into_iter()
                     .map(DiffRow::Line),
             ),
-            Block::Gap { lo, hi, context } => rows.push(DiffRow::Gap { lo, hi, context }),
+            Block::Gap { lo, hi, context } => rows.extend(gap_rows(lo, hi, context, content.len())),
         }
     }
     rows
@@ -490,6 +542,22 @@ mod tests {
         let (segs, _) = layout(&hunks, &c, &rev);
         assert_eq!(segs[0].header, format!("@@ -8,23 +8,25 @@ {SENTINEL}0"));
         assert_eq!(segs[0].lines.last().unwrap(), " line 30");
+    }
+
+    #[test]
+    fn bars_per_gap() {
+        let bars = |lo, hi, n| -> Vec<Bar> {
+            gap_rows(lo, hi, String::new(), n)
+                .iter()
+                .filter_map(|r| r.bar())
+                .collect()
+        };
+        // Between hunks: two bars when large, one when small.
+        assert_eq!(bars(14, 57, 100), vec![Bar::Down, Bar::Up]);
+        assert_eq!(bars(14, 30, 100), vec![Bar::Single]);
+        // File edges only expand towards the hunk.
+        assert_eq!(bars(1, 50, 100), vec![Bar::Up]);
+        assert_eq!(bars(64, 101, 100), vec![Bar::Down]);
     }
 
     #[test]

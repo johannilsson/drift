@@ -484,26 +484,38 @@ const GAP_BG: Color = Color::Rgb(24, 28, 40);
 const CURSOR_BG: Color = Color::Rgb(44, 48, 66);
 const ACCENT: Color = Color::Rgb(122, 162, 247);
 
-fn gap_line(lo: usize, hi: usize, context: &str, selected: bool) -> Line<'static> {
+fn gap_line(lo: usize, hi: usize, context: &str, bar: diff::Bar, selected: bool) -> Line<'static> {
     let n = hi - lo;
     let noun = if n == 1 { "line" } else { "lines" };
     let dim = Style::default().fg(Color::DarkGray);
-    let mut spans = vec![Span::styled(
-        format!("  ⋯ {n} unchanged {noun} ({lo}–{}) ⋯", hi - 1),
-        dim,
-    )];
+    let arrow_style = if selected {
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+    } else {
+        dim
+    };
+    let arrow = match bar {
+        diff::Bar::Down => "↓",
+        diff::Bar::Up => "↑",
+        diff::Bar::Single => "⋯",
+    };
+    let mut spans = vec![
+        Span::styled(format!("  {arrow} "), arrow_style),
+        Span::styled(format!("{n} hidden {noun} ({lo}–{})", hi - 1), dim),
+    ];
     if selected {
         let key = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
-        if n > diff::EXPAND_STEP {
-            spans.push(Span::styled("    J", key));
-            spans.push(Span::styled(format!(" ↓{}  ", diff::EXPAND_STEP), dim));
-            spans.push(Span::styled("K", key));
-            spans.push(Span::styled(format!(" ↑{}  ", diff::EXPAND_STEP), dim));
-            spans.push(Span::styled("⏎", key));
-            spans.push(Span::styled(" all", dim));
-        } else {
-            spans.push(Span::styled("    ⏎", key));
-            spans.push(Span::styled(" expand", dim));
+        let step = diff::EXPAND_STEP;
+        match bar {
+            diff::Bar::Down | diff::Bar::Up => {
+                spans.push(Span::styled("    ⏎", key));
+                spans.push(Span::styled(format!(" {arrow}{step}  "), dim));
+                spans.push(Span::styled("a", key));
+                spans.push(Span::styled(" all", dim));
+            }
+            diff::Bar::Single => {
+                spans.push(Span::styled("    ⏎", key));
+                spans.push(Span::styled(" expand", dim));
+            }
         }
     }
     // Function context goes last so a long signature never pushes the hints off-screen.
@@ -560,9 +572,12 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                     .map(|(i, row)| {
                         let selected = i == app.diff_cursor;
                         let line = match row {
-                            diff::DiffRow::Gap { lo, hi, context } => {
-                                gap_line(*lo, *hi, context, selected)
-                            }
+                            diff::DiffRow::Gap {
+                                lo,
+                                hi,
+                                context,
+                                bar,
+                            } => gap_line(*lo, *hi, context, *bar, selected),
                             diff::DiffRow::Line(l) => {
                                 let l = l.clone();
                                 if selected {
@@ -800,13 +815,11 @@ fn refresh_state(app: &mut App) {
     {
         let file = file.clone();
         let on_gap = app.diff_rows.get(app.diff_cursor).and_then(|r| r.gap());
+        let bar = app.diff_rows.get(app.diff_cursor).and_then(|r| r.bar());
         app.diff_rows = render_diff(app, &file);
         // Keep the cursor on the gap it was on, if that gap still overlaps.
         if let Some((lo, hi)) = on_gap
-            && let Some(i) = app
-                .diff_rows
-                .iter()
-                .position(|r| r.gap().is_some_and(|(l, h)| l < hi && h > lo))
+            && let Some(i) = find_bar(&app.diff_rows, bar, |l, h| l < hi && h > lo)
         {
             app.diff_cursor = i;
         }
@@ -916,9 +929,14 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
                 }
 
                 // Expand the collapsed region under the cursor
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if let Some(bar) = app.diff_rows.get(app.diff_cursor).and_then(|r| r.bar()) {
+                        expand_at_cursor(app, bar.default_dir());
+                    }
+                }
+                KeyCode::Char('a') => expand_at_cursor(app, diff::ExpandDir::All),
                 KeyCode::Char('J') => expand_at_cursor(app, diff::ExpandDir::Down),
                 KeyCode::Char('K') => expand_at_cursor(app, diff::ExpandDir::Up),
-                KeyCode::Enter | KeyCode::Char(' ') => expand_at_cursor(app, diff::ExpandDir::All),
 
                 // Collapse everything back to git's default context
                 KeyCode::Char('x') => {
@@ -996,6 +1014,7 @@ fn expand_at_cursor(app: &mut App, dir: diff::ExpandDir) {
     let Some((lo, hi)) = app.diff_rows.get(app.diff_cursor).and_then(|r| r.gap()) else {
         return;
     };
+    let bar = app.diff_rows[app.diff_cursor].bar();
     let Some(file) = selected_file(app).cloned() else {
         return;
     };
@@ -1007,12 +1026,20 @@ fn expand_at_cursor(app: &mut App, dir: diff::ExpandDir) {
     app.diff_rows = render_diff(app, &file);
 
     // Follow what's left of the same gap; otherwise stay put (now on revealed lines).
-    if let Some(i) = app
-        .diff_rows
-        .iter()
-        .position(|r| r.gap().is_some_and(|(l, h)| l >= lo && h <= hi))
-    {
+    if let Some(i) = find_bar(&app.diff_rows, bar, |l, h| l >= lo && h <= hi) {
         app.diff_cursor = i;
     }
     clamp_diff_position(app);
+}
+
+/// Finds a gap bar matching `pred`, preferring one of the same kind as `bar`.
+fn find_bar(
+    rows: &[diff::DiffRow],
+    bar: Option<diff::Bar>,
+    pred: impl Fn(usize, usize) -> bool,
+) -> Option<usize> {
+    let matches = |r: &diff::DiffRow| r.gap().is_some_and(|(l, h)| pred(l, h));
+    rows.iter()
+        .position(|r| matches(r) && r.bar() == bar)
+        .or_else(|| rows.iter().position(matches))
 }
