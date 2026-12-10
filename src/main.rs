@@ -648,10 +648,10 @@ fn main() -> io::Result<()> {
     // inside the main repo), so watch it separately to catch HEAD changes there too.
     if let Some(ref gd) = git_dir {
         let gd_path = Path::new(gd);
-        if !gd_path.starts_with(&repo_root) {
-            if let Err(e) = watcher.watch(gd_path, RecursiveMode::Recursive) {
-                app.watch_error.get_or_insert_with(|| e.to_string());
-            }
+        if !gd_path.starts_with(&repo_root)
+            && let Err(e) = watcher.watch(gd_path, RecursiveMode::Recursive)
+        {
+            app.watch_error.get_or_insert_with(|| e.to_string());
         }
     }
 
