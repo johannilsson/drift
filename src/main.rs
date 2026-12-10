@@ -7,7 +7,10 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -639,7 +642,11 @@ fn open_editor(
     }
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    )?;
 
     let mut launched = false;
     for candidate in candidates {
@@ -651,7 +658,11 @@ fn open_editor(
     }
 
     enable_raw_mode()?;
-    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableMouseCapture
+    )?;
     terminal.clear()?;
 
     if !launched {
@@ -675,7 +686,7 @@ fn main() -> io::Result<()> {
 
     enable_raw_mode()?;
     let mut out = stdout();
-    execute!(out, EnterAlternateScreen)?;
+    execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(out);
     let mut terminal = Terminal::new(backend)?;
 
@@ -746,11 +757,15 @@ fn main() -> io::Result<()> {
             draw(&mut terminal, &mut app)?;
         }
 
-        // Poll for a key event; short timeout so FS events stay responsive
-        if event::poll(Duration::from_millis(50))?
-            && let Ok(Event::Key(key)) = event::read()
-        {
-            match handle_key(&mut app, key) {
+        // Poll for input; short timeout so FS events stay responsive
+        if event::poll(Duration::from_millis(50))? {
+            let action = match event::read() {
+                Ok(Event::Key(key)) => handle_key(&mut app, key),
+                Ok(Event::Mouse(mouse)) => handle_mouse(&mut app, mouse),
+                Ok(Event::Resize(..)) => KeyAction::None,
+                _ => continue,
+            };
+            match action {
                 KeyAction::Quit => break,
                 KeyAction::OpenEditor(path) => {
                     open_editor(&mut terminal, &path)?;
@@ -770,7 +785,11 @@ fn main() -> io::Result<()> {
     }
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    )?;
     terminal.show_cursor()?;
 
     Ok(())
@@ -846,15 +865,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
             KeyCode::Up | KeyCode::Char('k') => move_cursor(app, -1),
             KeyCode::Down | KeyCode::Char('j') => move_cursor(app, 1),
 
-            KeyCode::Enter => {
-                if let Some(file) = selected_file(app) {
-                    let file = file.clone();
-                    app.diff_rows = render_diff(app, &file);
-                    app.diff_scroll = 0;
-                    app.diff_cursor = first_gap_or_change(&app.diff_rows);
-                    app.view = AppView::Diff;
-                }
-            }
+            KeyCode::Enter => open_diff(app),
 
             KeyCode::Char('e') => {
                 if let Some(file) = selected_file(app) {
@@ -878,16 +889,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
             // Page moves shift both cursor and viewport, like a pager.
-            let page = |app: &mut App, delta: isize| {
-                let step = delta.unsigned_abs();
-                if delta < 0 {
-                    app.diff_cursor = app.diff_cursor.saturating_sub(step);
-                    app.diff_scroll = app.diff_scroll.saturating_sub(step);
-                } else {
-                    app.diff_cursor = (app.diff_cursor + step).min(last);
-                    app.diff_scroll += step;
-                }
-            };
+            let page = page_diff;
 
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
@@ -929,11 +931,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
                 }
 
                 // Expand the collapsed region under the cursor
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    if let Some(bar) = app.diff_rows.get(app.diff_cursor).and_then(|r| r.bar()) {
-                        expand_at_cursor(app, bar.default_dir());
-                    }
-                }
+                KeyCode::Enter | KeyCode::Char(' ') => expand_bar_at_cursor(app),
                 KeyCode::Char('a') => expand_at_cursor(app, diff::ExpandDir::All),
                 KeyCode::Char('J') => expand_at_cursor(app, diff::ExpandDir::Down),
                 KeyCode::Char('K') => expand_at_cursor(app, diff::ExpandDir::Up),
@@ -1042,4 +1040,78 @@ fn find_bar(
     rows.iter()
         .position(|r| matches(r) && r.bar() == bar)
         .or_else(|| rows.iter().position(matches))
+}
+
+fn open_diff(app: &mut App) {
+    if let Some(file) = selected_file(app).cloned() {
+        app.diff_rows = render_diff(app, &file);
+        app.diff_scroll = 0;
+        app.diff_cursor = first_gap_or_change(&app.diff_rows);
+        app.view = AppView::Diff;
+    }
+}
+
+/// Moves cursor and viewport together, like a pager.
+fn page_diff(app: &mut App, delta: isize) {
+    let last = app.diff_rows.len().saturating_sub(1);
+    let step = delta.unsigned_abs();
+    if delta < 0 {
+        app.diff_cursor = app.diff_cursor.saturating_sub(step);
+        app.diff_scroll = app.diff_scroll.saturating_sub(step);
+    } else {
+        app.diff_cursor = (app.diff_cursor + step).min(last);
+        app.diff_scroll += step;
+    }
+}
+
+/// Expands the bar under the cursor in its own direction (↓, ↑ or all).
+fn expand_bar_at_cursor(app: &mut App) {
+    if let Some(bar) = app.diff_rows.get(app.diff_cursor).and_then(|r| r.bar()) {
+        expand_at_cursor(app, bar.default_dir());
+    }
+}
+
+/// Lines scrolled per mouse wheel notch in the diff view.
+const WHEEL_STEP: isize = 3;
+
+fn handle_mouse(app: &mut App, mouse: MouseEvent) -> KeyAction {
+    // Row 0 is the title bar; content starts at row 1.
+    let content_row = (mouse.row as usize).checked_sub(1);
+    match app.view {
+        AppView::List => match mouse.kind {
+            MouseEventKind::ScrollDown => move_cursor(app, 1),
+            MouseEventKind::ScrollUp => move_cursor(app, -1),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(row) = content_row else {
+                    return KeyAction::None;
+                };
+                let visual = app.list_state.offset() + row;
+                if visual_to_file_index(&app.git_state, visual).is_some() {
+                    // Click selects; clicking the selected file opens it.
+                    if app.list_state.selected() == Some(visual) {
+                        open_diff(app);
+                    } else {
+                        app.list_state.select(Some(visual));
+                    }
+                }
+            }
+            _ => {}
+        },
+        AppView::Diff => match mouse.kind {
+            MouseEventKind::ScrollDown => page_diff(app, WHEEL_STEP),
+            MouseEventKind::ScrollUp => page_diff(app, -WHEEL_STEP),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(row) = content_row else {
+                    return KeyAction::None;
+                };
+                let idx = app.diff_scroll + row;
+                if idx < app.diff_rows.len() {
+                    app.diff_cursor = idx;
+                    expand_bar_at_cursor(app);
+                }
+            }
+            _ => {}
+        },
+    }
+    KeyAction::None
 }
