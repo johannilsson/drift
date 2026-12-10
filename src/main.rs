@@ -19,6 +19,9 @@ use ratatui::widgets::{
     List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 
+mod status;
+use status::fetch_git_state;
+
 // ---------------------------------------------------------------------------
 // Domain types
 // ---------------------------------------------------------------------------
@@ -104,119 +107,6 @@ fn run_git(args: &[&str]) -> Option<String> {
     } else {
         None
     }
-}
-
-fn parse_status_char(c: char) -> FileStatus {
-    match c {
-        'M' => FileStatus::Modified,
-        'A' => FileStatus::Added,
-        'D' => FileStatus::Deleted,
-        'R' => FileStatus::Renamed,
-        _ => FileStatus::Modified,
-    }
-}
-
-/// Parse `git diff --stat` output to extract per-file +/- counts.
-fn parse_diff_stat(stat_output: &str) -> std::collections::HashMap<String, (i32, i32)> {
-    let mut map = std::collections::HashMap::new();
-    for line in stat_output.lines() {
-        let parts: Vec<&str> = line.splitn(2, '|').collect();
-        if parts.len() != 2 {
-            continue;
-        }
-        let path = parts[0].trim().to_string();
-        let right = parts[1].trim();
-        let tokens: Vec<&str> = right.split_whitespace().collect();
-        if tokens.is_empty() {
-            continue;
-        }
-        if let Ok(total) = tokens[0].parse::<i32>() {
-            let markers = if tokens.len() > 1 { tokens[1] } else { "" };
-            let plus = markers.chars().filter(|&c| c == '+').count() as i32;
-            let minus = markers.chars().filter(|&c| c == '-').count() as i32;
-            let (added, removed) = if plus + minus > 0 {
-                let a = (total as f64 * plus as f64 / (plus + minus) as f64).round() as i32;
-                (a, total - a)
-            } else {
-                (0, 0)
-            };
-            map.insert(path, (added, removed));
-        }
-    }
-    map
-}
-
-fn fetch_git_state() -> GitState {
-    let mut state = GitState::default();
-
-    // Staged files
-    let staged_stat = run_git(&["diff", "--cached", "--stat"]).unwrap_or_default();
-    let staged_stat_map = parse_diff_stat(&staged_stat);
-
-    if let Some(output) = run_git(&["diff", "--cached", "--name-status"]) {
-        for line in output.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            let status_char = line.chars().next().unwrap_or(' ');
-            let path = line[1..].trim().to_string();
-            if path.is_empty() {
-                continue;
-            }
-            let (added, removed) = staged_stat_map.get(&path).copied().unwrap_or((0, 0));
-            state.staged.push(ChangedFile {
-                path,
-                status: parse_status_char(status_char),
-                staged: true,
-                added,
-                removed,
-            });
-        }
-    }
-
-    // Unstaged files
-    let unstaged_stat = run_git(&["diff", "--stat"]).unwrap_or_default();
-    let unstaged_stat_map = parse_diff_stat(&unstaged_stat);
-
-    if let Some(output) = run_git(&["diff", "--name-status"]) {
-        for line in output.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            let status_char = line.chars().next().unwrap_or(' ');
-            let path = line[1..].trim().to_string();
-            if path.is_empty() {
-                continue;
-            }
-            let (added, removed) = unstaged_stat_map.get(&path).copied().unwrap_or((0, 0));
-            state.unstaged.push(ChangedFile {
-                path,
-                status: parse_status_char(status_char),
-                staged: false,
-                added,
-                removed,
-            });
-        }
-    }
-
-    // Untracked files
-    if let Some(output) = run_git(&["ls-files", "--others", "--exclude-standard"]) {
-        for line in output.lines() {
-            let path = line.trim().to_string();
-            if path.is_empty() {
-                continue;
-            }
-            state.untracked.push(ChangedFile {
-                path,
-                status: FileStatus::Untracked,
-                staged: false,
-                added: 0,
-                removed: 0,
-            });
-        }
-    }
-
-    state
 }
 
 fn delta_available() -> bool {
@@ -574,43 +464,42 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
 // Editor
 // ---------------------------------------------------------------------------
 
+/// Runs `$EDITOR` the way git does: through the shell, so values with
+/// arguments such as `code --wait` work. Falls back to nvim, vim and vi.
 fn open_editor(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     path: &str,
 ) -> io::Result<()> {
-    let editor = std::env::var("EDITOR").ok();
-    let fallbacks = ["nvim", "vim", "vi"];
-
-    // Build candidate list: $EDITOR first, then fallbacks (deduped)
-    let mut candidates: Vec<&str> = Vec::new();
-    if let Some(ref e) = editor {
-        candidates.push(e.as_str());
-    }
-    for fb in &fallbacks {
-        if !candidates.contains(fb) {
-            candidates.push(fb);
-        }
-    }
-
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
 
-    let mut launched = false;
-    for candidate in candidates {
-        if let Ok(status) = Command::new(candidate).arg(path).status() {
-            let _ = status; // exit code is the editor's business
-            launched = true;
-            break;
+    let from_env = std::env::var("EDITOR")
+        .ok()
+        .filter(|e| !e.trim().is_empty())
+        .and_then(|editor| {
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!("{editor} \"$@\""))
+                .arg("sh")
+                .arg(path)
+                .status()
+                .ok()
+        })
+        // 127: the shell could not find the editor.
+        .is_some_and(|status| status.code() != Some(127));
+
+    if !from_env {
+        for candidate in ["nvim", "vim", "vi"] {
+            // Exit code is the editor's business; only a failed spawn moves on.
+            if Command::new(candidate).arg(path).status().is_ok() {
+                break;
+            }
         }
     }
 
     enable_raw_mode()?;
     execute!(terminal.backend_mut(), EnterAlternateScreen)?;
     terminal.clear()?;
-
-    if !launched {
-        // Nothing we can do — silently continue; user will see drift again
-    }
 
     Ok(())
 }
