@@ -166,8 +166,10 @@ impl Theme {
         }
     }
 
-    /// Arguments that make delta use this theme's colors.
-    pub fn delta_args(&self) -> Vec<String> {
+    /// Arguments that make delta use this theme's colors, with line numbers
+    /// laid out like the plain view's gutter: the new-side number,
+    /// right-aligned to `number_width`, then ` │`.
+    pub fn delta_args(&self, number_width: usize) -> Vec<String> {
         let mut args = vec![if self.light { "--light" } else { "--dark" }.to_string()];
         args.push("--syntax-theme".into());
         args.push(self.delta_syntax.into());
@@ -190,6 +192,22 @@ impl Theme {
         args.push(with("bold", self.text));
         args.push("--file-decoration-style".into());
         args.push(with("ul", self.dim));
+        args.push("--line-numbers".into());
+        args.push("--line-numbers-left-format".into());
+        args.push(String::new());
+        args.push("--line-numbers-right-format".into());
+        args.push(format!("{{np:>{number_width}}} │"));
+        for flag in [
+            "--line-numbers-zero-style",
+            "--line-numbers-plus-style",
+            "--line-numbers-minus-style",
+            "--line-numbers-left-style",
+            "--line-numbers-right-style",
+        ] {
+            args.push(flag.into());
+            // One color word is the foreground; a second would be the background.
+            args.push(delta_color(self.dim).unwrap_or_else(|| "normal".into()));
+        }
         args
     }
 }
@@ -262,10 +280,14 @@ mod tests {
 
     #[test]
     fn delta_args_use_theme_colors() {
-        let args = DARK.delta_args().join(" ");
+        let args = DARK.delta_args(3).join(" ");
         assert!(args.contains("--plus-style syntax #243626"), "{args}");
         assert!(args.contains("--syntax-theme Nord"), "{args}");
-        let args = ANSI.delta_args().join(" ");
+        assert!(
+            args.contains("--line-numbers-right-format {np:>3} │"),
+            "{args}"
+        );
+        let args = ANSI.delta_args(3).join(" ");
         assert!(args.contains("--minus-style red"), "{args}");
         assert!(args.contains("--file-decoration-style ul 8"), "{args}");
     }

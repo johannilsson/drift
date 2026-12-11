@@ -489,7 +489,7 @@ fn number_width(segments: &[Segment]) -> usize {
     max.to_string().len()
 }
 
-fn run_delta(input: &str) -> Option<Vec<Line<'static>>> {
+fn run_delta(input: &str, number_width: usize) -> Option<Vec<Line<'static>>> {
     use std::io::Write;
     use std::process::Stdio;
     let mut child = Command::new("delta")
@@ -499,7 +499,7 @@ fn run_delta(input: &str) -> Option<Vec<Line<'static>>> {
             "--hunk-header-decoration-style",
             "none",
         ])
-        .args(theme::current().delta_args())
+        .args(theme::current().delta_args(number_width))
         .env("COLORTERM", "truecolor")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -554,7 +554,7 @@ pub fn render(
     // Nothing to expand (binary, mode change, empty): show it as-is.
     if hunks.is_empty() {
         let lines = if use_delta && !raw.is_empty() {
-            run_delta(&raw).unwrap_or_else(|| raw.lines().map(colorize).collect())
+            run_delta(&raw, 4).unwrap_or_else(|| raw.lines().map(colorize).collect())
         } else {
             raw.lines().map(colorize).collect()
         };
@@ -579,7 +579,12 @@ pub fn render(
     }
     patch.push('\n');
 
-    let delta_out = if use_delta { run_delta(&patch) } else { None };
+    let width = number_width(&segments);
+    let delta_out = if use_delta {
+        run_delta(&patch, width)
+    } else {
+        None
+    };
     match delta_out {
         Some(lines) => {
             let mut current: Option<usize> = None;
@@ -601,7 +606,6 @@ pub fn render(
         }
         None => {
             preamble = header.iter().map(|l| colorize(l)).collect();
-            let width = number_width(&segments);
             for (i, s) in segments.iter().enumerate() {
                 seg_lines[i] = number_segment(s, width, syntax_for(path));
             }
