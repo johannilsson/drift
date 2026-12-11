@@ -170,15 +170,21 @@ fn status_char(status: &FileStatus) -> &'static str {
     }
 }
 
-fn build_title(branch: &str, state: &GitState, watch_error: Option<&str>) -> Line<'static> {
+/// ` drift  <branch>`: the start of the title bar in both views.
+fn title_prefix(branch: &str) -> Vec<Span<'static>> {
     let t = theme::current();
-    let mut spans = vec![
-        Span::raw(" drift  "),
+    vec![
+        Span::styled(" drift  ", Style::default().fg(t.text)),
         Span::styled(
             branch.to_string(),
             Style::default().fg(t.branch).add_modifier(Modifier::BOLD),
         ),
-    ];
+    ]
+}
+
+fn build_title(branch: &str, state: &GitState, watch_error: Option<&str>) -> Line<'static> {
+    let t = theme::current();
+    let mut spans = title_prefix(branch);
 
     let staged = state.staged.len();
     let unstaged = state.unstaged.len();
@@ -221,15 +227,26 @@ fn build_title(branch: &str, state: &GitState, watch_error: Option<&str>) -> Lin
     Line::from(spans)
 }
 
-fn build_list_items(state: &GitState) -> Vec<ListItem<'static>> {
+/// The diff view's title: the list's title prefix, then the file as the list
+/// shows it.
+fn build_diff_title(branch: &str, file: Option<&ChangedFile>) -> Line<'static> {
+    let mut spans = title_prefix(branch);
+    spans.push(Span::raw("  "));
+    if let Some(f) = file {
+        spans.extend(file_spans(f, true));
+    }
+    Line::from(spans)
+}
+
+fn build_list_lines(state: &GitState) -> Vec<Line<'static>> {
     let t = theme::current();
-    let mut items: Vec<ListItem<'static>> = Vec::new();
+    let mut items: Vec<Line<'static>> = Vec::new();
 
     let make_header = |label: &str, color: Color| {
-        ListItem::new(Line::from(Span::styled(
+        Line::from(Span::styled(
             format!("── {} ", label),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
-        )))
+        ))
     };
 
     if !state.staged.is_empty() {
@@ -254,32 +271,42 @@ fn build_list_items(state: &GitState) -> Vec<ListItem<'static>> {
     }
 
     if items.is_empty() {
-        items.push(ListItem::new(Line::from(Span::styled(
+        items.push(Line::from(Span::styled(
             "  No changes detected",
             Style::default().fg(t.dim),
-        ))));
+        )));
     }
 
     items
 }
 
-fn build_file_item(f: &ChangedFile) -> ListItem<'static> {
-    let sc = status_char(&f.status);
-    let style = status_style(&f.status);
+fn build_file_item(f: &ChangedFile) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(file_spans(f, false));
+    Line::from(spans)
+}
 
+/// Status letter, path and line counts: one file as both views show it.
+fn file_spans(f: &ChangedFile, bold: bool) -> Vec<Span<'static>> {
+    let t = theme::current();
+    let mut path_style = Style::default().fg(t.text);
+    if bold {
+        path_style = path_style.add_modifier(Modifier::BOLD);
+    }
     let mut spans = vec![
-        Span::styled(format!(" {} ", sc), style),
-        Span::styled(f.path.clone(), Style::default()),
+        Span::styled(
+            format!("{} ", status_char(&f.status)),
+            status_style(&f.status),
+        ),
+        Span::styled(f.path.clone(), path_style),
     ];
-
     if f.added > 0 || f.removed > 0 {
         spans.push(Span::styled(
             format!("  +{} -{}", f.added, f.removed),
-            Style::default().fg(theme::current().dim),
+            Style::default().fg(t.dim),
         ));
     }
-
-    ListItem::new(Line::from(spans))
+    spans
 }
 
 /// Returns None if the visual index points at a section header.
@@ -433,11 +460,23 @@ fn gap_line(lo: usize, hi: usize, context: &str, bar: diff::Bar, selected: bool)
     Line::from(spans).style(Style::default().bg(t.gap_bg))
 }
 
-/// Marks the row under the diff cursor: the theme's cursor background, or, for
-/// themes without one, the row's text in reverse video.
+/// Marks the row under the cursor: the theme's cursor background (added and
+/// removed lines keep their color, in its cursor variant), or, for themes
+/// without one, the row's text in reverse video.
 fn cursor_line(line: Line<'static>) -> Line<'static> {
-    match theme::current().cursor_bg {
-        Some(bg) => line.patch_style(Style::default().bg(bg)),
+    let t = theme::current();
+    match t.cursor_bg {
+        Some(bg) => {
+            let spans: Vec<Span<'static>> = line
+                .spans
+                .into_iter()
+                .map(|mut s| {
+                    s.style.bg = t.cursor_variant(s.style.bg);
+                    s
+                })
+                .collect();
+            Line::from(spans).style(line.style.bg(bg))
+        }
         None => Line::from(
             line.spans
                 .into_iter()
@@ -446,6 +485,26 @@ fn cursor_line(line: Line<'static>) -> Line<'static> {
         )
         .style(Style::default().add_modifier(Modifier::REVERSED)),
     }
+}
+
+/// One screen row, the same in the list and the diff: a cursor mark in the
+/// gutter, the cursor treatment, and padding so backgrounds span the row.
+fn screen_row(line: Line<'static>, selected: bool, width: usize) -> Line<'static> {
+    let line = if selected { cursor_line(line) } else { line };
+    let gutter = if selected {
+        Span::styled("▎", Style::default().fg(theme::current().accent))
+    } else {
+        Span::raw(" ")
+    };
+    let mut spans = vec![gutter];
+    let style = line.style;
+    spans.extend(line.spans);
+    let mut row = Line::from(spans).style(style);
+    let used = row.width();
+    if used < width {
+        row.spans.push(Span::raw(" ".repeat(width - used)));
+    }
+    row
 }
 
 fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
@@ -467,26 +526,29 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                 .style(Style::default().bg(t.title_bg));
                 frame.render_widget(title_para, chunks[0]);
 
-                let items = build_list_items(&app.git_state);
-                let list = List::new(items)
-                    .highlight_symbol("› ")
-                    .highlight_style(Style::default().add_modifier(Modifier::BOLD));
-                frame.render_stateful_widget(list, chunks[1], &mut app.list_state);
+                let width = chunks[1].width as usize;
+                let selected = app.list_state.selected();
+                let items: Vec<ListItem<'static>> = build_list_lines(&app.git_state)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, l)| ListItem::new(screen_row(l, selected == Some(i), width)))
+                    .collect();
+                frame.render_stateful_widget(List::new(items), chunks[1], &mut app.list_state);
             }
 
             AppView::Diff => {
-                let title = app
+                let file = app
                     .list_state
                     .selected()
                     .and_then(|vi| visual_to_file_index(&app.git_state, vi))
-                    .and_then(|fi| app.git_state.file_at_index(fi))
-                    .map(|f| format!(" {} ", f.path))
-                    .unwrap_or_else(|| " diff ".to_string());
+                    .and_then(|fi| app.git_state.file_at_index(fi));
+                let title = build_diff_title(&app.branch, file);
 
                 let title_para = Paragraph::new(title).style(Style::default().bg(t.title_bg));
                 frame.render_widget(title_para, chunks[0]);
 
                 let view_h = chunks[1].height as usize;
+                let width = chunks[1].width as usize;
                 app.diff_viewport_height = view_h.max(1);
                 scroll_to_cursor(app);
 
@@ -507,16 +569,7 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                             } => gap_line(*lo, *hi, context, *bar, selected),
                             diff::DiffRow::Line(l) => l.clone(),
                         };
-                        let line = if selected { cursor_line(line) } else { line };
-                        let gutter = if selected {
-                            Span::styled("▎", Style::default().fg(t.accent))
-                        } else {
-                            Span::raw(" ")
-                        };
-                        let mut spans = vec![gutter];
-                        let style = line.style;
-                        spans.extend(line.spans);
-                        Line::from(spans).style(style)
+                        screen_row(line, selected, width)
                     })
                     .collect();
 

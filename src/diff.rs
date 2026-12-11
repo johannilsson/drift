@@ -345,8 +345,11 @@ fn colorize(line: &str) -> Line<'static> {
         Line::from(Span::styled(owned, Style::default().fg(t.removed)))
     } else if owned.starts_with("@@") {
         Line::from(Span::styled(owned, Style::default().fg(t.hunk_header)))
-    } else {
+    } else if owned.starts_with(' ') || owned.is_empty() {
         Line::from(owned)
+    } else {
+        // File headers: `diff --git`, `index`, `---`, `+++`, mode lines.
+        Line::from(Span::styled(owned, Style::default().fg(t.dim)))
     }
 }
 
@@ -495,12 +498,8 @@ fn run_delta(input: &str) -> Option<Vec<Line<'static>>> {
             "raw",
             "--hunk-header-decoration-style",
             "none",
-            if theme::current().light {
-                "--light"
-            } else {
-                "--dark"
-            },
         ])
+        .args(theme::current().delta_args())
         .env("COLORTERM", "truecolor")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
