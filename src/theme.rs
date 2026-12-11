@@ -15,8 +15,9 @@ pub struct Theme {
     pub title_bg: Color,
     /// Background of collapsed-context (expand) bars.
     pub gap_bg: Color,
-    /// Background of the row under the diff cursor.
-    pub cursor_bg: Color,
+    /// Background of the row under the diff cursor. `None` shows that row in
+    /// reverse video instead, which reads on any terminal palette.
+    pub cursor_bg: Option<Color>,
     /// Cursor gutter mark and key hints.
     pub accent: Color,
     /// Branch name in the title bar.
@@ -44,7 +45,7 @@ pub const DARK: Theme = Theme {
     name: "dark",
     title_bg: Color::Rgb(32, 32, 44),
     gap_bg: Color::Rgb(24, 28, 40),
-    cursor_bg: Color::Rgb(44, 48, 66),
+    cursor_bg: Some(Color::Rgb(44, 48, 66)),
     accent: Color::Rgb(122, 162, 247),
     branch: Color::Cyan,
     dim: Color::DarkGray,
@@ -65,7 +66,7 @@ pub const LIGHT: Theme = Theme {
     name: "light",
     title_bg: Color::Rgb(228, 230, 238),
     gap_bg: Color::Rgb(238, 241, 248),
-    cursor_bg: Color::Rgb(214, 222, 240),
+    cursor_bg: Some(Color::Rgb(214, 222, 240)),
     accent: Color::Rgb(40, 90, 200),
     branch: Color::Rgb(0, 110, 140),
     dim: Color::Rgb(120, 120, 130),
@@ -88,7 +89,8 @@ pub const ANSI: Theme = Theme {
     name: "ansi",
     title_bg: Color::Reset,
     gap_bg: Color::Reset,
-    cursor_bg: Color::DarkGray,
+    // Any ANSI background would hide some text color on some palette.
+    cursor_bg: None,
     accent: Color::Blue,
     branch: Color::Cyan,
     dim: Color::DarkGray,
@@ -138,6 +140,23 @@ mod tests {
     fn lookup_is_case_insensitive() {
         assert_eq!(by_name(" Light ").map(|t| t.name), Some("light"));
         assert!(by_name("nope").is_none());
+    }
+
+    #[test]
+    fn text_stays_visible_on_cursor_row() {
+        for t in THEMES {
+            let Some(cursor_bg) = t.cursor_bg else {
+                continue;
+            };
+            for (what, fg) in [
+                ("dim", t.dim),
+                ("accent", t.accent),
+                ("added", t.added),
+                ("removed", t.removed),
+            ] {
+                assert_ne!(fg, cursor_bg, "{}: {what} matches cursor_bg", t.name);
+            }
+        }
     }
 
     #[test]

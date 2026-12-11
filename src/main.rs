@@ -430,8 +430,22 @@ fn gap_line(lo: usize, hi: usize, context: &str, bar: diff::Bar, selected: bool)
     if !context.is_empty() {
         spans.push(Span::styled(format!("    {context}"), dim));
     }
-    let bg = if selected { t.cursor_bg } else { t.gap_bg };
-    Line::from(spans).style(Style::default().bg(bg))
+    Line::from(spans).style(Style::default().bg(t.gap_bg))
+}
+
+/// Marks the row under the diff cursor: the theme's cursor background, or, for
+/// themes without one, the row's text in reverse video.
+fn cursor_line(line: Line<'static>) -> Line<'static> {
+    match theme::current().cursor_bg {
+        Some(bg) => line.patch_style(Style::default().bg(bg)),
+        None => Line::from(
+            line.spans
+                .into_iter()
+                .map(|s| Span::raw(s.content))
+                .collect::<Vec<_>>(),
+        )
+        .style(Style::default().add_modifier(Modifier::REVERSED)),
+    }
 }
 
 fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
@@ -491,15 +505,9 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                                 context,
                                 bar,
                             } => gap_line(*lo, *hi, context, *bar, selected),
-                            diff::DiffRow::Line(l) => {
-                                let l = l.clone();
-                                if selected {
-                                    l.patch_style(Style::default().bg(t.cursor_bg))
-                                } else {
-                                    l
-                                }
-                            }
+                            diff::DiffRow::Line(l) => l.clone(),
                         };
+                        let line = if selected { cursor_line(line) } else { line };
                         let gutter = if selected {
                             Span::styled("▎", Style::default().fg(t.accent))
                         } else {
