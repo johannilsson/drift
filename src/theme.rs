@@ -168,7 +168,9 @@ impl Theme {
 
     /// Arguments that make delta use this theme's colors, with line numbers
     /// laid out like the plain view's gutter: the new-side number,
-    /// right-aligned to `number_width`, then ` │`.
+    /// right-aligned to `number_width`, then ` │`, then a blank column where
+    /// the plain view puts its `+`/`-` marker, so code starts in the same
+    /// column in both views.
     pub fn delta_args(&self, number_width: usize) -> Vec<String> {
         let mut args = vec![if self.light { "--light" } else { "--dark" }.to_string()];
         args.push("--syntax-theme".into());
@@ -196,7 +198,7 @@ impl Theme {
         args.push("--line-numbers-left-format".into());
         args.push(String::new());
         args.push("--line-numbers-right-format".into());
-        args.push(format!("{{np:>{number_width}}} │"));
+        args.push(format!("{{np:>{number_width}}} │ "));
         for flag in [
             "--line-numbers-zero-style",
             "--line-numbers-plus-style",
@@ -284,7 +286,7 @@ mod tests {
         assert!(args.contains("--plus-style syntax #243626"), "{args}");
         assert!(args.contains("--syntax-theme Nord"), "{args}");
         assert!(
-            args.contains("--line-numbers-right-format {np:>3} │"),
+            args.contains("--line-numbers-right-format {np:>3} │ "),
             "{args}"
         );
         let args = ANSI.delta_args(3).join(" ");
