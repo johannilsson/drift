@@ -19,6 +19,8 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, Theme, ThemeSet};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 
+use crate::theme;
+
 /// Number of lines revealed by one expand step.
 pub const EXPAND_STEP: usize = 20;
 
@@ -335,32 +337,34 @@ fn layout<'a>(
 }
 
 fn colorize(line: &str) -> Line<'static> {
+    let t = theme::current();
     let owned = line.to_string();
     if owned.starts_with('+') && !owned.starts_with("+++") {
-        Line::from(Span::styled(owned, Style::default().fg(Color::Green)))
+        Line::from(Span::styled(owned, Style::default().fg(t.added)))
     } else if owned.starts_with('-') && !owned.starts_with("---") {
-        Line::from(Span::styled(owned, Style::default().fg(Color::Red)))
+        Line::from(Span::styled(owned, Style::default().fg(t.removed)))
     } else if owned.starts_with("@@") {
-        Line::from(Span::styled(owned, Style::default().fg(Color::Cyan)))
+        Line::from(Span::styled(owned, Style::default().fg(t.hunk_header)))
     } else {
         Line::from(owned)
     }
 }
-
-const ADD_BG: Color = Color::Rgb(0, 40, 0);
-const DEL_BG: Color = Color::Rgb(63, 0, 1);
 
 fn syntax_set() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
     SET.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
-fn theme() -> &'static Theme {
+/// The syntect theme named by the active drift theme. Themes without one still
+/// get a syntect theme here (highlighter state needs one) but stay uncolored:
+/// see [`highlight`].
+fn syntax_theme() -> &'static Theme {
     static THEME: OnceLock<Theme> = OnceLock::new();
     THEME.get_or_init(|| {
         let mut themes = ThemeSet::load_defaults().themes;
+        let name = theme::current().syntax.unwrap_or("base16-ocean.dark");
         themes
-            .remove("base16-ocean.dark")
+            .remove(name)
             .unwrap_or_else(|| themes.into_values().next().unwrap_or_default())
     })
 }
@@ -380,6 +384,10 @@ fn syntax_for(path: &str) -> &'static SyntaxReference {
 
 /// Syntax-highlights one line of code into spans, with an optional background.
 fn highlight(hl: &mut HighlightLines, code: &str, bg: Option<Color>) -> Vec<Span<'static>> {
+    if theme::current().syntax.is_none() {
+        let st = bg.map_or_else(Style::default, |bg| Style::default().bg(bg));
+        return vec![Span::styled(code.to_string(), st)];
+    }
     let with_nl = format!("{code}\n");
     let Ok(regions) = hl.highlight_line(&with_nl, syntax_set()) else {
         return vec![Span::raw(code.to_string())];
@@ -412,9 +420,14 @@ fn highlight(hl: &mut HighlightLines, code: &str, bg: Option<Color>) -> Vec<Span
 /// code. Like delta, old and new sides keep separate highlighter state so
 /// multi-line constructs stay correct on both.
 fn number_segment(seg: &Segment, width: usize, syntax: &SyntaxReference) -> Vec<Line<'static>> {
-    let gutter_style = Style::default().fg(Color::DarkGray);
-    let mut old_hl = HighlightLines::new(syntax, theme());
-    let mut new_hl = HighlightLines::new(syntax, theme());
+    let t = theme::current();
+    let gutter_style = Style::default().fg(t.dim);
+    let line_style = |fg: Color, bg: Option<Color>| {
+        let st = Style::default().fg(fg);
+        bg.map_or(st, |bg| st.bg(bg))
+    };
+    let mut old_hl = HighlightLines::new(syntax, syntax_theme());
+    let mut new_hl = HighlightLines::new(syntax, syntax_theme());
     let mut new = seg.new_s;
     seg.lines
         .iter()
@@ -423,13 +436,13 @@ fn number_segment(seg: &Segment, width: usize, syntax: &SyntaxReference) -> Vec<
             let (number, prefix_style, body) = match prefix {
                 "+" => (
                     Some(new),
-                    Style::default().fg(Color::Green).bg(ADD_BG),
-                    highlight(&mut new_hl, code, Some(ADD_BG)),
+                    line_style(t.added, t.add_bg),
+                    highlight(&mut new_hl, code, t.add_bg),
                 ),
                 "-" => (
                     None,
-                    Style::default().fg(Color::Red).bg(DEL_BG),
-                    highlight(&mut old_hl, code, Some(DEL_BG)),
+                    line_style(t.removed, t.del_bg),
+                    highlight(&mut old_hl, code, t.del_bg),
                 ),
                 "\\" => (
                     None,
@@ -482,6 +495,11 @@ fn run_delta(input: &str) -> Option<Vec<Line<'static>>> {
             "raw",
             "--hunk-header-decoration-style",
             "none",
+            if theme::current().light {
+                "--light"
+            } else {
+                "--dark"
+            },
         ])
         .env("COLORTERM", "truecolor")
         .stdin(Stdio::piped())
@@ -721,7 +739,7 @@ mod tests {
 
     #[test]
     fn plain_view_highlights_by_file_type() {
-        let mut hl = HighlightLines::new(syntax_for("src/main.rs"), theme());
+        let mut hl = HighlightLines::new(syntax_for("src/main.rs"), syntax_theme());
         let spans = highlight(&mut hl, "let x = \"hi\";", None);
         let colors: BTreeSet<String> = spans.iter().map(|s| format!("{:?}", s.style.fg)).collect();
         assert!(colors.len() > 1, "expected several colors, got {colors:?}");

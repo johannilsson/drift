@@ -26,6 +26,7 @@ use ratatui::widgets::{
 };
 
 mod status;
+mod theme;
 mod watch;
 use status::fetch_git_state;
 
@@ -149,13 +150,14 @@ fn render_diff(app: &App, file: &ChangedFile) -> Vec<diff::DiffRow> {
 // ---------------------------------------------------------------------------
 
 fn status_style(status: &FileStatus) -> Style {
-    match status {
-        FileStatus::Modified => Style::default().fg(Color::Yellow),
-        FileStatus::Added => Style::default().fg(Color::Green),
-        FileStatus::Deleted => Style::default().fg(Color::Red),
-        FileStatus::Renamed => Style::default().fg(Color::Cyan),
-        FileStatus::Untracked => Style::default().fg(Color::Magenta),
-    }
+    let t = theme::current();
+    Style::default().fg(match status {
+        FileStatus::Modified => t.modified,
+        FileStatus::Added => t.added,
+        FileStatus::Deleted => t.removed,
+        FileStatus::Renamed => t.renamed,
+        FileStatus::Untracked => t.untracked,
+    })
 }
 
 fn status_char(status: &FileStatus) -> &'static str {
@@ -169,13 +171,12 @@ fn status_char(status: &FileStatus) -> &'static str {
 }
 
 fn build_title(branch: &str, state: &GitState, watch_error: Option<&str>) -> Line<'static> {
+    let t = theme::current();
     let mut spans = vec![
         Span::raw(" drift  "),
         Span::styled(
             branch.to_string(),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(t.branch).add_modifier(Modifier::BOLD),
         ),
     ];
 
@@ -188,21 +189,21 @@ fn build_title(branch: &str, state: &GitState, watch_error: Option<&str>) -> Lin
         if staged > 0 {
             spans.push(Span::styled(
                 format!("+{staged}"),
-                Style::default().fg(Color::Green),
+                Style::default().fg(t.added),
             ));
             spans.push(Span::raw(" "));
         }
         if unstaged > 0 {
             spans.push(Span::styled(
                 format!("!{unstaged}"),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(t.modified),
             ));
             spans.push(Span::raw(" "));
         }
         if untracked > 0 {
             spans.push(Span::styled(
                 format!("?{untracked}"),
-                Style::default().fg(Color::Magenta),
+                Style::default().fg(t.untracked),
             ));
             spans.push(Span::raw(" "));
         }
@@ -213,7 +214,7 @@ fn build_title(branch: &str, state: &GitState, watch_error: Option<&str>) -> Lin
     if let Some(err) = watch_error {
         spans.push(Span::styled(
             format!(" auto-refresh off: {err} "),
-            Style::default().fg(Color::Red),
+            Style::default().fg(t.error),
         ));
     }
 
@@ -221,6 +222,7 @@ fn build_title(branch: &str, state: &GitState, watch_error: Option<&str>) -> Lin
 }
 
 fn build_list_items(state: &GitState) -> Vec<ListItem<'static>> {
+    let t = theme::current();
     let mut items: Vec<ListItem<'static>> = Vec::new();
 
     let make_header = |label: &str, color: Color| {
@@ -231,21 +233,21 @@ fn build_list_items(state: &GitState) -> Vec<ListItem<'static>> {
     };
 
     if !state.staged.is_empty() {
-        items.push(make_header("Staged", Color::Green));
+        items.push(make_header("Staged", t.added));
         for f in &state.staged {
             items.push(build_file_item(f));
         }
     }
 
     if !state.unstaged.is_empty() {
-        items.push(make_header("Unstaged", Color::Yellow));
+        items.push(make_header("Unstaged", t.modified));
         for f in &state.unstaged {
             items.push(build_file_item(f));
         }
     }
 
     if !state.untracked.is_empty() {
-        items.push(make_header("Untracked", Color::Magenta));
+        items.push(make_header("Untracked", t.untracked));
         for f in &state.untracked {
             items.push(build_file_item(f));
         }
@@ -254,7 +256,7 @@ fn build_list_items(state: &GitState) -> Vec<ListItem<'static>> {
     if items.is_empty() {
         items.push(ListItem::new(Line::from(Span::styled(
             "  No changes detected",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(t.dim),
         ))));
     }
 
@@ -273,7 +275,7 @@ fn build_file_item(f: &ChangedFile) -> ListItem<'static> {
     if f.added > 0 || f.removed > 0 {
         spans.push(Span::styled(
             format!("  +{} -{}", f.added, f.removed),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme::current().dim),
         ));
     }
 
@@ -389,17 +391,13 @@ fn file_to_visual_index(state: &GitState, fi: usize) -> usize {
 // Rendering
 // ---------------------------------------------------------------------------
 
-const TITLE_BG: Color = Color::Rgb(32, 32, 44);
-const GAP_BG: Color = Color::Rgb(24, 28, 40);
-const CURSOR_BG: Color = Color::Rgb(44, 48, 66);
-const ACCENT: Color = Color::Rgb(122, 162, 247);
-
 fn gap_line(lo: usize, hi: usize, context: &str, bar: diff::Bar, selected: bool) -> Line<'static> {
     let n = hi - lo;
     let noun = if n == 1 { "line" } else { "lines" };
-    let dim = Style::default().fg(Color::DarkGray);
+    let t = theme::current();
+    let dim = Style::default().fg(t.dim);
     let arrow_style = if selected {
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
     } else {
         dim
     };
@@ -413,7 +411,7 @@ fn gap_line(lo: usize, hi: usize, context: &str, bar: diff::Bar, selected: bool)
         Span::styled(format!("{n} hidden {noun} ({lo}–{})", hi - 1), dim),
     ];
     if selected {
-        let key = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+        let key = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
         let step = diff::EXPAND_STEP;
         match bar {
             diff::Bar::Down | diff::Bar::Up => {
@@ -432,11 +430,12 @@ fn gap_line(lo: usize, hi: usize, context: &str, bar: diff::Bar, selected: bool)
     if !context.is_empty() {
         spans.push(Span::styled(format!("    {context}"), dim));
     }
-    let bg = if selected { CURSOR_BG } else { GAP_BG };
+    let bg = if selected { t.cursor_bg } else { t.gap_bg };
     Line::from(spans).style(Style::default().bg(bg))
 }
 
 fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
+    let t = theme::current();
     terminal.draw(|frame| {
         let size = frame.area();
         let chunks = Layout::default()
@@ -451,7 +450,7 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                     &app.git_state,
                     app.watch_error.as_deref(),
                 ))
-                .style(Style::default().bg(TITLE_BG));
+                .style(Style::default().bg(t.title_bg));
                 frame.render_widget(title_para, chunks[0]);
 
                 let items = build_list_items(&app.git_state);
@@ -470,7 +469,7 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                     .map(|f| format!(" {} ", f.path))
                     .unwrap_or_else(|| " diff ".to_string());
 
-                let title_para = Paragraph::new(title).style(Style::default().bg(TITLE_BG));
+                let title_para = Paragraph::new(title).style(Style::default().bg(t.title_bg));
                 frame.render_widget(title_para, chunks[0]);
 
                 let view_h = chunks[1].height as usize;
@@ -495,14 +494,14 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                             diff::DiffRow::Line(l) => {
                                 let l = l.clone();
                                 if selected {
-                                    l.patch_style(Style::default().bg(CURSOR_BG))
+                                    l.patch_style(Style::default().bg(t.cursor_bg))
                                 } else {
                                     l
                                 }
                             }
                         };
                         let gutter = if selected {
-                            Span::styled("▎", Style::default().fg(ACCENT))
+                            Span::styled("▎", Style::default().fg(t.accent))
                         } else {
                             Span::raw(" ")
                         };
@@ -582,7 +581,62 @@ fn open_editor(
     Ok(())
 }
 
+const USAGE: &str = "usage: drift [--theme <name>] [--list-themes]
+
+Options:
+  --theme <name>   color theme (also $DRIFT_THEME); default: dark
+  --list-themes    print the available themes and exit
+  -h, --help       print this help and exit";
+
+/// Picks the theme from `--theme`, then `$DRIFT_THEME`, then the default.
+/// Exits on bad arguments or an unknown theme name.
+fn parse_args() -> theme::Theme {
+    let fail = |msg: String| -> ! {
+        eprintln!("drift: {msg}");
+        std::process::exit(2);
+    };
+    let mut from_arg = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            "--list-themes" => {
+                for t in theme::THEMES {
+                    println!("{}", t.name);
+                }
+                std::process::exit(0);
+            }
+            "--theme" => match args.next() {
+                Some(name) => from_arg = Some(name),
+                None => fail("--theme needs a name".into()),
+            },
+            _ => match arg.strip_prefix("--theme=") {
+                Some(name) => from_arg = Some(name.to_string()),
+                None => fail(format!("unknown argument '{arg}'\n\n{USAGE}")),
+            },
+        }
+    }
+    let (name, source) = match from_arg {
+        Some(name) => (name, "--theme"),
+        None => match std::env::var("DRIFT_THEME") {
+            Ok(name) if !name.trim().is_empty() => (name, "DRIFT_THEME"),
+            _ => return theme::DARK,
+        },
+    };
+    theme::by_name(&name).unwrap_or_else(|| {
+        fail(format!(
+            "unknown theme '{name}' (from {source}); available: {}",
+            theme::names()
+        ))
+    })
+}
+
 fn main() -> io::Result<()> {
+    theme::init(parse_args());
+
     let repo_root = run_git(&["rev-parse", "--show-toplevel"])
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| {

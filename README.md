@@ -17,6 +17,18 @@ Run from within any git repository:
 drift
 ```
 
+## Themes
+
+Pick a color theme with `--theme <name>`, or set `DRIFT_THEME` in your shell profile (the flag wins). `drift --list-themes` lists them.
+
+| Theme | Description |
+|-------|-------------|
+| `dark` | default; truecolor, for dark terminals |
+| `light` | truecolor, for light terminals |
+| `ansi` | only the terminal's 16 ANSI colors, no syntax highlighting; follows your terminal's palette and works without truecolor |
+
+The theme also sets delta's `--light`/`--dark` mode when delta renders the diff.
+
 ## Keys
 
 ### List view
