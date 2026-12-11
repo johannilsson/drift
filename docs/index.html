@@ -90,60 +90,17 @@ drift
 <h2>Themes</h2>
 
 <p>
-Three themes are built in. The figures above use <tt>dark</tt>, the default.
-Pick another with <tt>--theme</tt>, or set <tt>DRIFT_THEME</tt> in your shell
-profile:
+Three themes are built in: <tt>dark</tt> (the default, used in the figures
+above), <tt>light</tt> for light terminals, and <tt>ansi</tt>, which uses only
+your terminal's 16 colors so it follows your color scheme and works where full
+color doesn't. Pick one with <tt>--theme</tt>, or set <tt>DRIFT_THEME</tt> in
+your shell profile:
 </p>
 
 <pre>
 drift --theme light
 drift --list-themes
 </pre>
-
-<table border="2" cellpadding="8" cellspacing="0" bgcolor="#ffffff">
-<tr><td>
-<pre><font color="#24292f"><span style="color:#323232;background:#e8eaf0"> drift  </span><span style="color:#0086b3;background:#e8eaf0;font-weight:bold">main</span><span style="background:#e8eaf0">  </span><span style="color:#9a6700;background:#e8eaf0">M </span><span style="color:#323232;background:#e8eaf0;font-weight:bold">src/main.rs</span><span style="color:#8c8f8c;background:#e8eaf0">  +2 -1</span><span style="background:#e8eaf0">                                        </span>
- <span style="color:#8c8f8c">diff --git a/src/main.rs b/src/main.rs</span>
- <span style="color:#8c8f8c">index ab9e607..b255486 100644</span>
- <span style="color:#8c8f8c">--- a/src/main.rs</span>
- <span style="color:#8c8f8c">+++ b/src/main.rs</span>
-<span style="background:#f3f5fa"> </span><span style="color:#8c8f8c;background:#f3f5fa">  ↑ 161 hidden lines (1–161)    fn status_char(status: &amp;FileStatus) -&gt; &amp;'</span>
- <span style="color:#8c8f8c">162 │</span> <span style="color:#323232">    </span><span style="color:#a71d5d;font-weight:bold">match</span><span style="color:#323232"> status {</span>
- <span style="color:#8c8f8c">163 │</span> <span style="color:#323232">        FileStatus::Modified </span><span style="color:#a71d5d;font-weight:bold">=&gt;</span><span style="color:#323232"> </span><span style="color:#183691">"M"</span><span style="color:#323232">,</span>
- <span style="color:#8c8f8c">164 │</span> <span style="color:#323232">        FileStatus::Added </span><span style="color:#a71d5d;font-weight:bold">=&gt;</span><span style="color:#323232"> </span><span style="color:#183691">"A"</span><span style="color:#323232">,</span>
- <span style="color:#8c8f8c">    │</span><span style="color:#bd2c00;background:#fdeae8">-</span><span style="color:#323232;background:#fdeae8">        FileStatus::Deleted </span><span style="color:#a71d5d;background:#fdeae8;font-weight:bold">=&gt;</span><span style="color:#323232;background:#fdeae8"> </span><span style="color:#183691;background:#fdeae8">"-"</span><span style="color:#323232;background:#fdeae8">,</span>
- <span style="color:#8c8f8c">165 │</span><span style="color:#1a7f37;background:#e2f8e6">+</span><span style="color:#323232;background:#e2f8e6">        FileStatus::Deleted </span><span style="color:#a71d5d;background:#e2f8e6;font-weight:bold">=&gt;</span><span style="color:#323232;background:#e2f8e6"> </span><span style="color:#183691;background:#e2f8e6">"D"</span><span style="color:#323232;background:#e2f8e6">,</span>
-<span style="color:#183691;background:#dae2f4">▎</span><span style="color:#8c8f8c;background:#dae2f4">166 │</span><span style="color:#1a7f37;background:#c4eccc">+</span><span style="color:#323232;background:#c4eccc">        FileStatus::Renamed </span><span style="color:#a71d5d;background:#c4eccc;font-weight:bold">=&gt;</span><span style="color:#323232;background:#c4eccc"> </span><span style="color:#183691;background:#c4eccc">"R"</span><span style="color:#323232;background:#c4eccc">,</span><span style="background:#dae2f4">                                </span>
- <span style="color:#8c8f8c">167 │</span> <span style="color:#323232">        FileStatus::Untracked </span><span style="color:#a71d5d;font-weight:bold">=&gt;</span><span style="color:#323232"> </span><span style="color:#183691">"?"</span><span style="color:#323232">,</span>
- <span style="color:#8c8f8c">168 │</span> <span style="color:#323232">    }</span>
- <span style="color:#8c8f8c">169 │</span> <span style="color:#323232">}</span>
-<span style="background:#f3f5fa"> </span><span style="color:#8c8f8c;background:#f3f5fa">  ↓ 927 hidden lines (170–1096)</span><span style="background:#f3f5fa">                                          </span></font></pre>
-</td></tr>
-</table>
-<p><i>Fig. 3 &mdash; <tt>light</tt>, for light terminals.</i></p>
-
-<table border="2" cellpadding="8" cellspacing="0" bgcolor="#000000">
-<tr><td>
-<pre><font color="#c0c0c0"> drift  <span style="color:#00cdcd;font-weight:bold">main</span>  <span style="color:#cdcd00">M </span><span style="font-weight:bold">src/main.rs</span><span style="color:#7f7f7f">  +2 -1</span>
- <span style="color:#7f7f7f">diff --git a/src/main.rs b/src/main.rs</span>
- <span style="color:#7f7f7f">index ab9e607..b255486 100644</span>
- <span style="color:#7f7f7f">--- a/src/main.rs</span>
- <span style="color:#7f7f7f">+++ b/src/main.rs</span>
- <span style="color:#7f7f7f">  ↑ 161 hidden lines (1–161)    fn status_char(status: &amp;FileStatus) -&gt; &amp;'</span>
- <span style="color:#7f7f7f">162 │</span>     match status {
- <span style="color:#7f7f7f">163 │</span>         FileStatus::Modified =&gt; "M",
- <span style="color:#7f7f7f">164 │</span>         FileStatus::Added =&gt; "A",
- <span style="color:#7f7f7f">    │</span><span style="color:#cd0000">-</span>        FileStatus::Deleted =&gt; "-",
- <span style="color:#7f7f7f">165 │</span><span style="color:#00cd00">+</span>        FileStatus::Deleted =&gt; "D",
-<span style="color:#000000;background:#3b78ff">▎</span><span style="color:#000000;background:#c0c0c0">166 │+        FileStatus::Renamed =&gt; "R",                                </span>
- <span style="color:#7f7f7f">167 │</span>         FileStatus::Untracked =&gt; "?",
- <span style="color:#7f7f7f">168 │</span>     }
- <span style="color:#7f7f7f">169 │</span> }
- <span style="color:#7f7f7f">  ↓ 927 hidden lines (170–1096)</span></font></pre>
-</td></tr>
-</table>
-<p><i>Fig. 4 &mdash; <tt>ansi</tt> uses only your terminal's 16 colors, so it follows
-your color scheme and works where full color doesn't.</i></p>
 
 <p>
 Got <a href="https://github.com/dandavison/delta">delta</a> installed? drift uses
