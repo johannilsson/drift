@@ -1,7 +1,7 @@
 //! Color themes.
 //!
 //! Every color drift draws comes from the active [`Theme`]. The theme is chosen
-//! once at startup (`--theme <name>`, else `$DRIFT_THEME`, else `dark`) and read
+//! once at startup (`--theme <name>`, else `$DRIFT_THEME`, else `auto`) and read
 //! through [`current`].
 
 use std::sync::OnceLock;
@@ -144,15 +144,52 @@ pub const ANSI: Theme = Theme {
 
 pub const THEMES: &[Theme] = &[DARK, LIGHT, ANSI];
 
+/// Not a theme of its own: picks `light` or `dark` at startup to match the
+/// terminal's background, see [`detect`].
+pub const AUTO: &str = "auto";
+
+/// The theme called `name`; `auto` resolves through [`detect`].
 pub fn by_name(name: &str) -> Option<Theme> {
+    if name.trim().eq_ignore_ascii_case(AUTO) {
+        return Some(detect());
+    }
     THEMES
         .iter()
         .find(|t| t.name.eq_ignore_ascii_case(name.trim()))
         .copied()
 }
 
-pub fn names() -> String {
-    THEMES.iter().map(|t| t.name).collect::<Vec<_>>().join(", ")
+pub fn names() -> Vec<&'static str> {
+    std::iter::once(AUTO)
+        .chain(THEMES.iter().map(|t| t.name))
+        .collect()
+}
+
+/// `light` or `dark`, whichever suits the background. Asks the terminal for
+/// its background color (OSC 11), which follows the system appearance in
+/// terminals that switch with it; terminals that don't answer fall back to
+/// the system appearance itself.
+pub fn detect() -> Theme {
+    use terminal_colorsaurus::{QueryOptions, ThemeMode};
+    let light = match terminal_colorsaurus::theme_mode(QueryOptions::default()) {
+        Ok(mode) => mode == ThemeMode::Light,
+        Err(_) => system_is_light(),
+    };
+    if light { LIGHT } else { DARK }
+}
+
+/// Whether the OS is in light mode. Only macOS is asked: `AppleInterfaceStyle`
+/// is `Dark` in dark mode and unset in light mode. Elsewhere, assume dark.
+fn system_is_light() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleInterfaceStyle"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|o| !String::from_utf8_lossy(&o.stdout).contains("Dark"))
+        .unwrap_or(false)
 }
 
 impl Theme {

@@ -13,3 +13,4 @@ crossterm = "0.29"
 notify = "8"
 ansi-to-tui = "8"
 syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+terminal-colorsaurus = "1"

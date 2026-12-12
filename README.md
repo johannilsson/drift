@@ -23,9 +23,12 @@ Pick a color theme with `--theme <name>`, or set `DRIFT_THEME` in your shell pro
 
 | Theme | Description |
 |-------|-------------|
-| `dark` | default; truecolor, for dark terminals |
+| `auto` | default; `light` or `dark`, whichever matches the terminal's background |
+| `dark` | truecolor, for dark terminals |
 | `light` | truecolor, for light terminals |
 | `ansi` | only the terminal's 16 ANSI colors, no syntax highlighting; follows your terminal's palette and works without truecolor |
+
+`auto` asks the terminal for its background color when drift starts, so it follows the system's light or dark appearance in terminals that switch with it. If the terminal doesn't answer, drift uses the macOS appearance setting, and `dark` elsewhere.
 
 When delta renders the diff, drift passes it the theme's colors for added and removed lines and the closest syntax theme delta has, so both renderers match the list.
 
