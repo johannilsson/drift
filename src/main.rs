@@ -645,7 +645,8 @@ fn open_editor(
 const USAGE: &str = "usage: drift [--theme <name>] [--list-themes]
 
 Options:
-  --theme <name>   color theme (also $DRIFT_THEME); default: dark
+  --theme <name>   color theme (also $DRIFT_THEME); default: auto, which
+                   picks light or dark to match the terminal
   --list-themes    print the available themes and exit
   -h, --help       print this help and exit";
 
@@ -665,8 +666,8 @@ fn parse_args() -> theme::Theme {
                 std::process::exit(0);
             }
             "--list-themes" => {
-                for t in theme::THEMES {
-                    println!("{}", t.name);
+                for name in theme::names() {
+                    println!("{name}");
                 }
                 std::process::exit(0);
             }
@@ -684,13 +685,13 @@ fn parse_args() -> theme::Theme {
         Some(name) => (name, "--theme"),
         None => match std::env::var("DRIFT_THEME") {
             Ok(name) if !name.trim().is_empty() => (name, "DRIFT_THEME"),
-            _ => return theme::DARK,
+            _ => return theme::detect(),
         },
     };
     theme::by_name(&name).unwrap_or_else(|| {
         fail(format!(
             "unknown theme '{name}' (from {source}); available: {}",
-            theme::names()
+            theme::names().join(", ")
         ))
     })
 }
