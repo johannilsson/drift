@@ -36,23 +36,19 @@ pub struct Theme {
     pub error: Color,
     /// Hunk headers in the fallback (non-highlighted) view.
     pub hunk_header: Color,
-    /// Backgrounds of added / removed lines (plain view and delta).
+    /// Backgrounds of added / removed lines.
     pub add_bg: Option<Color>,
     pub del_bg: Option<Color>,
     /// The same backgrounds on the cursor row, so the cursor shows on changed
     /// lines without losing their color.
     pub add_cursor_bg: Option<Color>,
     pub del_cursor_bg: Option<Color>,
-    /// Backgrounds of the changed words inside a changed line (delta only).
+    /// Backgrounds of the changed words inside a changed line; `None` makes
+    /// them bold instead.
     pub add_emph_bg: Option<Color>,
     pub del_emph_bg: Option<Color>,
     /// syntect theme for syntax highlighting; `None` leaves code uncolored.
     pub syntax: Option<&'static str>,
-    /// delta's closest syntax theme: delta takes its themes from bat, which
-    /// lacks some of syntect's defaults (`delta --list-syntax-themes`).
-    pub delta_syntax: &'static str,
-    /// Passed to delta as `--light` / `--dark`.
-    pub light: bool,
 }
 
 /// Built on the base16-ocean palette that colors the code, so the list, the
@@ -80,8 +76,6 @@ pub const DARK: Theme = Theme {
     add_emph_bg: Some(Color::Rgb(62, 94, 60)),
     del_emph_bg: Some(Color::Rgb(110, 56, 62)),
     syntax: Some("base16-ocean.dark"),
-    delta_syntax: "Nord",
-    light: false,
 };
 
 /// Built on the InspiredGitHub palette that colors the code.
@@ -108,8 +102,6 @@ pub const LIGHT: Theme = Theme {
     add_emph_bg: Some(Color::Rgb(172, 238, 187)),
     del_emph_bg: Some(Color::Rgb(255, 193, 186)),
     syntax: Some("InspiredGitHub"),
-    delta_syntax: "GitHub",
-    light: true,
 };
 
 /// Uses only the terminal's 16 ANSI colors, so it follows the terminal's own
@@ -138,8 +130,6 @@ pub const ANSI: Theme = Theme {
     add_emph_bg: None,
     del_emph_bg: None,
     syntax: None,
-    delta_syntax: "ansi",
-    light: false,
 };
 
 pub const THEMES: &[Theme] = &[DARK, LIGHT, ANSI];
@@ -202,80 +192,6 @@ impl Theme {
             other => other,
         }
     }
-
-    /// Arguments that make delta use this theme's colors, with line numbers
-    /// laid out like the plain view's gutter: the new-side number,
-    /// right-aligned to `number_width`, then ` │`, then a blank column where
-    /// the plain view puts its `+`/`-` marker, so code starts in the same
-    /// column in both views.
-    pub fn delta_args(&self, number_width: usize) -> Vec<String> {
-        let mut args = vec![if self.light { "--light" } else { "--dark" }.to_string()];
-        args.push("--syntax-theme".into());
-        args.push(self.delta_syntax.into());
-        let mut style = |flag: &str, bg: Option<Color>, ansi: &str| {
-            args.push(flag.into());
-            args.push(match bg.and_then(delta_color) {
-                Some(c) => format!("syntax {c}"),
-                None => ansi.into(),
-            });
-        };
-        style("--plus-style", self.add_bg, "green");
-        style("--minus-style", self.del_bg, "red");
-        style("--plus-emph-style", self.add_emph_bg, "bold green");
-        style("--minus-emph-style", self.del_emph_bg, "bold red");
-        let with = |base: &str, c: Color| match delta_color(c) {
-            Some(c) => format!("{base} {c}"),
-            None => base.to_string(),
-        };
-        args.push("--file-style".into());
-        args.push(with("bold", self.text));
-        args.push("--file-decoration-style".into());
-        args.push(with("ul", self.dim));
-        args.push("--line-numbers".into());
-        args.push("--line-numbers-left-format".into());
-        args.push(String::new());
-        args.push("--line-numbers-right-format".into());
-        args.push(format!("{{np:>{number_width}}} │ "));
-        for flag in [
-            "--line-numbers-zero-style",
-            "--line-numbers-plus-style",
-            "--line-numbers-minus-style",
-            "--line-numbers-left-style",
-            "--line-numbers-right-style",
-        ] {
-            args.push(flag.into());
-            // One color word is the foreground; a second would be the background.
-            args.push(delta_color(self.dim).unwrap_or_else(|| "normal".into()));
-        }
-        args
-    }
-}
-
-/// A color as delta's styles spell it: `#rrggbb`, or an ANSI number so the
-/// terminal's palette applies. `None` for the terminal default.
-fn delta_color(c: Color) -> Option<String> {
-    let n = match c {
-        Color::Rgb(r, g, b) => return Some(format!("#{r:02x}{g:02x}{b:02x}")),
-        Color::Indexed(n) => n,
-        Color::Black => 0,
-        Color::Red => 1,
-        Color::Green => 2,
-        Color::Yellow => 3,
-        Color::Blue => 4,
-        Color::Magenta => 5,
-        Color::Cyan => 6,
-        Color::Gray => 7,
-        Color::DarkGray => 8,
-        Color::LightRed => 9,
-        Color::LightGreen => 10,
-        Color::LightYellow => 11,
-        Color::LightBlue => 12,
-        Color::LightMagenta => 13,
-        Color::LightCyan => 14,
-        Color::White => 15,
-        Color::Reset => return None,
-    };
-    Some(n.to_string())
 }
 
 static CURRENT: OnceLock<Theme> = OnceLock::new();
@@ -315,20 +231,6 @@ mod tests {
                 assert_ne!(fg, cursor_bg, "{}: {what} matches cursor_bg", t.name);
             }
         }
-    }
-
-    #[test]
-    fn delta_args_use_theme_colors() {
-        let args = DARK.delta_args(3).join(" ");
-        assert!(args.contains("--plus-style syntax #243626"), "{args}");
-        assert!(args.contains("--syntax-theme Nord"), "{args}");
-        assert!(
-            args.contains("--line-numbers-right-format {np:>3} │ "),
-            "{args}"
-        );
-        let args = ANSI.delta_args(3).join(" ");
-        assert!(args.contains("--minus-style red"), "{args}");
-        assert!(args.contains("--file-decoration-style ul 8"), "{args}");
     }
 
     #[test]

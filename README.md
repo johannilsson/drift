@@ -30,8 +30,6 @@ Pick a color theme with `--theme <name>`, or set `DRIFT_THEME` in your shell pro
 
 `auto` asks the terminal for its background color when drift starts, so it follows the system's light or dark appearance in terminals that switch with it. If the terminal doesn't answer, drift uses the macOS appearance setting, and `dark` elsewhere.
 
-When delta renders the diff, drift passes it the theme's colors for added and removed lines and the closest syntax theme delta has, so both renderers match the list.
-
 ## Keys
 
 ### List view

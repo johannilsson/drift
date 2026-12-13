@@ -110,7 +110,6 @@ struct App {
     /// Revealed new-side line numbers per (path, staged).
     expansions: HashMap<(String, bool), BTreeSet<usize>>,
     diff_viewport_height: usize,
-    use_delta: bool,
     /// Set when the file watcher could not start, so changes won't auto-refresh.
     watch_error: Option<String>,
 }
@@ -128,13 +127,6 @@ pub(crate) fn run_git(args: &[&str]) -> Option<String> {
     }
 }
 
-fn delta_available() -> bool {
-    Command::new("delta")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
 fn render_diff(app: &App, file: &ChangedFile) -> Vec<diff::DiffRow> {
     let empty = BTreeSet::new();
     let revealed = app
@@ -142,7 +134,7 @@ fn render_diff(app: &App, file: &ChangedFile) -> Vec<diff::DiffRow> {
         .get(&(file.path.clone(), file.staged))
         .unwrap_or(&empty);
     let untracked = file.status == FileStatus::Untracked;
-    diff::render(&file.path, file.staged, untracked, app.use_delta, revealed)
+    diff::render(&file.path, file.staged, untracked, revealed)
 }
 
 // ---------------------------------------------------------------------------
@@ -719,7 +711,6 @@ fn main() -> io::Result<()> {
     let git_state = fetch_git_state();
     let branch = fetch_branch();
     let initial_selection = first_file_visual(&git_state);
-    let use_delta = delta_available();
 
     let mut app = App {
         git_state,
@@ -731,7 +722,6 @@ fn main() -> io::Result<()> {
         diff_cursor: 0,
         expansions: HashMap::new(),
         diff_viewport_height: 24,
-        use_delta,
         watch_error: None,
     };
 
