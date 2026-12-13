@@ -363,6 +363,7 @@ dependencies = [
  "syntect",
  "terminal-colorsaurus",
  "two-face",
+ "unicode-width",
 ]
 
 [[package]]

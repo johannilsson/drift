@@ -14,4 +14,5 @@ notify = "8"
 syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 terminal-colorsaurus = "1"
 similar = "3.3.0"
+unicode-width = "0.2"
 two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }

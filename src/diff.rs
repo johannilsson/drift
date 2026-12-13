@@ -47,7 +47,9 @@ impl Bar {
 
 #[derive(Debug, Clone)]
 pub enum DiffRow {
-    Line(Line<'static>),
+    /// A rendered line. When wrapped, its continuation rows are indented by
+    /// `indent` columns: past the line number gutter and `+`/`-` prefix.
+    Line { line: Line<'static>, indent: usize },
     /// A collapsed run of unchanged lines, `[lo, hi)` in new-side line numbers (1-based).
     Gap {
         lo: usize,
@@ -61,14 +63,14 @@ impl DiffRow {
     pub fn gap(&self) -> Option<(usize, usize)> {
         match self {
             DiffRow::Gap { lo, hi, .. } => Some((*lo, *hi)),
-            DiffRow::Line(_) => None,
+            DiffRow::Line { .. } => None,
         }
     }
 
     pub fn bar(&self) -> Option<Bar> {
         match self {
             DiffRow::Gap { bar, .. } => Some(*bar),
-            DiffRow::Line(_) => None,
+            DiffRow::Line { .. } => None,
         }
     }
 }
@@ -296,6 +298,13 @@ fn colorize(line: &str) -> Line<'static> {
     } else {
         // File headers: `diff --git`, `index`, `---`, `+++`, mode lines.
         Line::from(Span::styled(owned, Style::default().fg(t.dim)))
+    }
+}
+
+fn header_row(line: &str) -> DiffRow {
+    DiffRow::Line {
+        line: colorize(line),
+        indent: 0,
     }
 }
 
@@ -633,7 +642,7 @@ pub fn render(
 
     // Nothing to expand (binary, mode change, empty): show it as-is.
     if hunks.is_empty() {
-        return raw.lines().map(|l| DiffRow::Line(colorize(l))).collect();
+        return raw.lines().map(header_row).collect();
     }
 
     let content = new_side_content(path, staged);
@@ -641,13 +650,15 @@ pub fn render(
     let width = number_width(&blocks);
     let syntax = syntax_for(path);
 
-    let mut rows: Vec<DiffRow> = header.iter().map(|l| DiffRow::Line(colorize(l))).collect();
+    let mut rows: Vec<DiffRow> = header.iter().map(|l| header_row(l)).collect();
+    // Gutter: number, " │", then the one-column prefix.
+    let indent = width + 3;
     for block in blocks {
         match block {
             Block::Segment(seg) => rows.extend(
                 number_segment(&seg, width, syntax)
                     .into_iter()
-                    .map(DiffRow::Line),
+                    .map(|line| DiffRow::Line { line, indent }),
             ),
             Block::Gap { lo, hi, context } => rows.extend(gap_rows(lo, hi, context, content.len())),
         }
