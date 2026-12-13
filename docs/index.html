@@ -4,6 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>drift - watch your git repo change</title>
+<style>
+/* The figures follow the system appearance, like drift's auto theme. */
+.light { display: none; }
+@media (prefers-color-scheme: light) {
+  .dark { display: none; }
+  .light { display: table; }
+}
+</style>
 </head>
 <body bgcolor="#c0c0c0" text="#000000" link="#0000ee" vlink="#551a8b">
 
@@ -22,7 +30,7 @@ tool) and shows you which files changed, as they change. Pick a file to see its 
 That's it.
 </p>
 
-<table border="2" cellpadding="8" cellspacing="0" bgcolor="#000000">
+<table class="dark" border="2" cellpadding="8" cellspacing="0" bgcolor="#000000">
 <tr><td>
 <pre><font color="#c0c0c0"><span style="color:#c0c5ce;background:#2b303b"> drift  </span><span style="color:#96b5b4;background:#2b303b;font-weight:bold">main</span><span style="background:#2b303b">  </span><span style="color:#a3be8c;background:#2b303b">+1</span><span style="background:#2b303b"> </span><span style="color:#ebcb8b;background:#2b303b">!2</span><span style="background:#2b303b"> </span><span style="color:#b48ead;background:#2b303b">?1</span><span style="background:#2b303b">                                                    </span>
  <span style="color:#a3be8c;font-weight:bold">── Staged</span>
@@ -34,26 +42,58 @@ That's it.
   <span style="color:#b48ead">? </span><span style="color:#c0c5ce">docs/index.html</span></font></pre>
 </td></tr>
 </table>
+<table class="light" border="2" cellpadding="8" cellspacing="0" bgcolor="#ffffff">
+<tr><td>
+<pre><font color="#323232"><span style="color:#323232;background:#e8eaf0"> drift  </span><span style="color:#0086b3;background:#e8eaf0;font-weight:bold">main</span><span style="background:#e8eaf0">  </span><span style="color:#1a7f37;background:#e8eaf0">+1</span><span style="background:#e8eaf0"> </span><span style="color:#9a6700;background:#e8eaf0">!2</span><span style="background:#e8eaf0"> </span><span style="color:#795da3;background:#e8eaf0">?1</span><span style="background:#e8eaf0">                                                    </span>
+ <span style="color:#1a7f37;font-weight:bold">── Staged</span>
+  <span style="color:#1a7f37">A </span><span style="color:#323232">src/status.rs</span><span style="color:#8c8f8c">  +144 -0</span>
+ <span style="color:#9a6700;font-weight:bold">── Unstaged</span>
+  <span style="color:#9a6700">M </span><span style="color:#323232">README.md</span><span style="color:#8c8f8c">  +4 -0</span>
+<span style="color:#183691;background:#dae2f4">▎</span><span style="background:#dae2f4"> </span><span style="color:#9a6700;background:#dae2f4">M </span><span style="color:#323232;background:#dae2f4">src/main.rs</span><span style="color:#8c8f8c;background:#dae2f4">  +2 -1</span><span style="background:#dae2f4">                                                    </span>
+ <span style="color:#795da3;font-weight:bold">── Untracked</span>
+  <span style="color:#795da3">? </span><span style="color:#323232">docs/index.html</span></font></pre>
+</td></tr>
+</table>
 <p><i>Fig. 1 &mdash; the list. Files show up here the moment you save them.</i></p>
 
-<table border="2" cellpadding="8" cellspacing="0" bgcolor="#000000">
+<table class="dark" border="2" cellpadding="8" cellspacing="0" bgcolor="#000000">
 <tr><td>
 <pre><font color="#c0c0c0"><span style="color:#c0c5ce;background:#2b303b"> drift  </span><span style="color:#96b5b4;background:#2b303b;font-weight:bold">main</span><span style="background:#2b303b">  </span><span style="color:#ebcb8b;background:#2b303b">M </span><span style="color:#c0c5ce;background:#2b303b;font-weight:bold">src/main.rs</span><span style="color:#65737e;background:#2b303b">  +2 -1</span><span style="background:#2b303b">                                        </span>
  <span style="color:#65737e">diff --git a/src/main.rs b/src/main.rs</span>
- <span style="color:#65737e">index ab9e607..b255486 100644</span>
+ <span style="color:#65737e">index 62f3d40..0e963ef 100644</span>
  <span style="color:#65737e">--- a/src/main.rs</span>
  <span style="color:#65737e">+++ b/src/main.rs</span>
 <span style="background:#20242d"> </span><span style="color:#65737e;background:#20242d">  ↑ 161 hidden lines (1–161)    fn status_char(status: &amp;FileStatus) -&gt; &amp;'</span>
  <span style="color:#65737e">162 │</span> <span style="color:#c0c5ce">    </span><span style="color:#b48ead">match</span><span style="color:#c0c5ce"> status {</span>
  <span style="color:#65737e">163 │</span> <span style="color:#c0c5ce">        FileStatus::Modified =&gt; "</span><span style="color:#a3be8c">M</span><span style="color:#c0c5ce">",</span>
- <span style="color:#65737e">164 │</span> <span style="color:#c0c5ce">        FileStatus::Added =&gt; "</span><span style="color:#a3be8c">A</span><span style="color:#c0c5ce">",</span>
- <span style="color:#65737e">    │</span><span style="color:#bf616a;background:#3e2428">-</span><span style="color:#c0c5ce;background:#3e2428">        FileStatus::Deleted =&gt; "</span><span style="color:#a3be8c;background:#6e383e">-</span><span style="color:#c0c5ce;background:#3e2428">",</span>
- <span style="color:#65737e">165 │</span><span style="color:#a3be8c;background:#243626">+</span><span style="color:#c0c5ce;background:#243626">        FileStatus::Deleted =&gt; "</span><span style="color:#a3be8c;background:#3e5e3c">D</span><span style="color:#c0c5ce;background:#243626">",</span>
- <span style="color:#65737e">166 │</span><span style="color:#a3be8c;background:#243626">+</span><span style="color:#c0c5ce;background:#243626">        FileStatus::Renamed =&gt; "</span><span style="color:#a3be8c;background:#243626">R</span><span style="color:#c0c5ce;background:#243626">",</span>
- <span style="color:#65737e">167 │</span> <span style="color:#c0c5ce">        FileStatus::Untracked =&gt; "</span><span style="color:#a3be8c">?</span><span style="color:#c0c5ce">",</span>
- <span style="color:#65737e">168 │</span> <span style="color:#c0c5ce">    }</span>
- <span style="color:#65737e">169 │</span> <span style="color:#c0c5ce">}</span>
+ <span style="color:#65737e">164 │ </span><span style="color:#c0c5ce">        FileStatus::Added =&gt; "</span><span style="color:#a3be8c">A</span><span style="color:#c0c5ce">",</span>
+ <span style="color:#65737e">    │</span><span style="color:#bf616a;background:#3e2428">-</span><span style="color:#c0c5ce;background:#3e2428">        FileStatus::Deleted =&gt; "</span><span style="color:#a3be8c;background:#6e383e">-</span><span style="color:#c0c5ce;background:#3e2428">",                                </span>
+ <span style="color:#65737e">165 │</span><span style="color:#a3be8c;background:#243626">+</span><span style="color:#c0c5ce;background:#243626">        FileStatus::Deleted =&gt; "</span><span style="color:#a3be8c;background:#3e5e3c">D</span><span style="color:#c0c5ce;background:#243626">",                                </span>
+ <span style="color:#65737e">166 │</span><span style="color:#a3be8c;background:#243626">+</span><span style="color:#c0c5ce;background:#243626">        FileStatus::Renamed =&gt; "</span><span style="color:#a3be8c;background:#243626">R</span><span style="color:#c0c5ce;background:#243626">",                                </span>
+ <span style="color:#65737e">167 │ </span><span style="color:#c0c5ce">        FileStatus::Untracked =&gt; "</span><span style="color:#a3be8c">?</span><span style="color:#c0c5ce">",</span>
+ <span style="color:#65737e">168 │ </span><span style="color:#c0c5ce">    }</span>
+ <span style="color:#65737e">169 │ </span><span style="color:#c0c5ce">}</span>
 <span style="color:#8fa1b3;background:#3a4252">▎</span><span style="color:#8fa1b3;background:#3a4252;font-weight:bold">  ↓ </span><span style="color:#65737e;background:#3a4252">927 hidden lines (170–1096)</span><span style="color:#8fa1b3;background:#3a4252;font-weight:bold">    ⏎</span><span style="color:#65737e;background:#3a4252"> ↓20  </span><span style="color:#8fa1b3;background:#3a4252;font-weight:bold">a</span><span style="color:#65737e;background:#3a4252"> all</span><span style="background:#3a4252">                          </span></font></pre>
+</td></tr>
+</table>
+<table class="light" border="2" cellpadding="8" cellspacing="0" bgcolor="#ffffff">
+<tr><td>
+<pre><font color="#323232"><span style="color:#323232;background:#e8eaf0"> drift  </span><span style="color:#0086b3;background:#e8eaf0;font-weight:bold">main</span><span style="background:#e8eaf0">  </span><span style="color:#9a6700;background:#e8eaf0">M </span><span style="color:#323232;background:#e8eaf0;font-weight:bold">src/main.rs</span><span style="color:#8c8f8c;background:#e8eaf0">  +2 -1</span><span style="background:#e8eaf0">                                        </span>
+ <span style="color:#8c8f8c">diff --git a/src/main.rs b/src/main.rs</span>
+ <span style="color:#8c8f8c">index 62f3d40..0e963ef 100644</span>
+ <span style="color:#8c8f8c">--- a/src/main.rs</span>
+ <span style="color:#8c8f8c">+++ b/src/main.rs</span>
+<span style="background:#f3f5fa"> </span><span style="color:#8c8f8c;background:#f3f5fa">  ↑ 161 hidden lines (1–161)    fn status_char(status: &amp;FileStatus) -&gt; &amp;'</span>
+ <span style="color:#8c8f8c">162 │</span> <span style="color:#323232">    </span><span style="color:#a71d5d;font-weight:bold">match</span><span style="color:#323232"> status {</span>
+ <span style="color:#8c8f8c">163 │</span> <span style="color:#323232">        FileStatus::Modified </span><span style="color:#a71d5d;font-weight:bold">=&gt;</span><span style="color:#323232"> </span><span style="color:#183691">"M"</span><span style="color:#323232">,</span>
+ <span style="color:#8c8f8c">164 │ </span><span style="color:#323232">        FileStatus::Added </span><span style="color:#a71d5d;font-weight:bold">=&gt;</span><span style="color:#323232"> </span><span style="color:#183691">"A"</span><span style="color:#323232">,</span>
+ <span style="color:#8c8f8c">    │</span><span style="color:#bd2c00;background:#fdeae8">-</span><span style="color:#323232;background:#fdeae8">        FileStatus::Deleted </span><span style="color:#a71d5d;background:#fdeae8;font-weight:bold">=&gt;</span><span style="color:#323232;background:#fdeae8"> </span><span style="color:#183691;background:#fdeae8">"</span><span style="color:#183691;background:#ffc1ba">-</span><span style="color:#183691;background:#fdeae8">"</span><span style="color:#323232;background:#fdeae8">,                                </span>
+ <span style="color:#8c8f8c">165 │</span><span style="color:#1a7f37;background:#e2f8e6">+</span><span style="color:#323232;background:#e2f8e6">        FileStatus::Deleted </span><span style="color:#a71d5d;background:#e2f8e6;font-weight:bold">=&gt;</span><span style="color:#323232;background:#e2f8e6"> </span><span style="color:#183691;background:#e2f8e6">"</span><span style="color:#183691;background:#aceebb">D</span><span style="color:#183691;background:#e2f8e6">"</span><span style="color:#323232;background:#e2f8e6">,                                </span>
+ <span style="color:#8c8f8c">166 │</span><span style="color:#1a7f37;background:#e2f8e6">+</span><span style="color:#323232;background:#e2f8e6">        FileStatus::Renamed </span><span style="color:#a71d5d;background:#e2f8e6;font-weight:bold">=&gt;</span><span style="color:#323232;background:#e2f8e6"> </span><span style="color:#183691;background:#e2f8e6">"R"</span><span style="color:#323232;background:#e2f8e6">,                                </span>
+ <span style="color:#8c8f8c">167 │ </span><span style="color:#323232">        FileStatus::Untracked </span><span style="color:#a71d5d;font-weight:bold">=&gt;</span><span style="color:#323232"> </span><span style="color:#183691">"?"</span><span style="color:#323232">,</span>
+ <span style="color:#8c8f8c">168 │ </span><span style="color:#323232">    }</span>
+ <span style="color:#8c8f8c">169 │ </span><span style="color:#323232">}</span>
+<span style="color:#183691;background:#dae2f4">▎</span><span style="color:#183691;background:#dae2f4;font-weight:bold">  ↓ </span><span style="color:#8c8f8c;background:#dae2f4">927 hidden lines (170–1096)</span><span style="color:#183691;background:#dae2f4;font-weight:bold">    ⏎</span><span style="color:#8c8f8c;background:#dae2f4"> ↓20  </span><span style="color:#183691;background:#dae2f4;font-weight:bold">a</span><span style="color:#8c8f8c;background:#dae2f4"> all</span><span style="background:#dae2f4">                          </span></font></pre>
 </td></tr>
 </table>
 <p><i>Fig. 2 &mdash; press Enter for the diff. Unchanged lines fold away; press Enter on a bar to unfold them.</i></p>
@@ -90,11 +130,12 @@ drift
 <h2>Themes</h2>
 
 <p>
-Three themes are built in: <tt>dark</tt> (the default, used in the figures
-above), <tt>light</tt> for light terminals, and <tt>ansi</tt>, which uses only
-your terminal's 16 colors so it follows your color scheme and works where full
-color doesn't. Pick one with <tt>--theme</tt>, or set <tt>DRIFT_THEME</tt> in
-your shell profile:
+Three themes are built in: <tt>dark</tt>, <tt>light</tt>, and <tt>ansi</tt>,
+which uses only your terminal's 16 colors so it follows your color scheme and
+works where full color doesn't. By default drift picks <tt>light</tt> or
+<tt>dark</tt> to match your terminal's background, the same way the figures
+above follow your system's appearance. Pick one with <tt>--theme</tt>, or set
+<tt>DRIFT_THEME</tt> in your shell profile:
 </p>
 
 <pre>
