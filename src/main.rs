@@ -28,6 +28,7 @@ use ratatui::widgets::{
 mod status;
 mod theme;
 mod watch;
+mod wrap;
 use status::fetch_git_state;
 
 // ---------------------------------------------------------------------------
@@ -105,8 +106,14 @@ struct App {
     list_state: ListState,
     view: AppView,
     diff_rows: Vec<diff::DiffRow>,
+    /// First screen row shown, counting wrapped rows.
     diff_scroll: usize,
     diff_cursor: usize,
+    /// Screen row each diff row starts at, plus the total at the end; set by
+    /// `draw` for the current width.
+    diff_offsets: Vec<usize>,
+    /// Wrap long diff lines instead of cutting them off.
+    wrap: bool,
     /// Revealed new-side line numbers per (path, staged).
     expansions: HashMap<(String, bool), BTreeSet<usize>>,
     diff_viewport_height: usize,
@@ -499,6 +506,50 @@ fn screen_row(line: Line<'static>, selected: bool, width: usize) -> Line<'static
     row
 }
 
+/// Screen rows of one diff row, wrapped to `wrap_width` columns if set.
+fn diff_row_lines(
+    row: &diff::DiffRow,
+    selected: bool,
+    wrap_width: Option<usize>,
+) -> Vec<Line<'static>> {
+    match row {
+        diff::DiffRow::Gap {
+            lo,
+            hi,
+            context,
+            bar,
+        } => vec![gap_line(*lo, *hi, context, *bar, selected)],
+        diff::DiffRow::Line { line, indent } => match wrap_width {
+            Some(w) => wrap::wrap(line, *indent, w),
+            None => vec![line.clone()],
+        },
+    }
+}
+
+/// Screen row each of `rows` starts at, plus the total row count at the end.
+fn diff_offsets(rows: &[diff::DiffRow], wrap_width: Option<usize>) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(rows.len() + 1);
+    let mut at = 0;
+    offsets.push(at);
+    for row in rows {
+        at += match (row, wrap_width) {
+            (diff::DiffRow::Line { line, indent }, Some(w)) => wrap::height(line, *indent, w),
+            _ => 1,
+        };
+        offsets.push(at);
+    }
+    offsets
+}
+
+/// The diff row shown on screen row `screen_row`, given [`diff_offsets`].
+fn row_at(offsets: &[usize], screen_row: usize) -> usize {
+    let last = offsets.len().saturating_sub(2);
+    offsets
+        .partition_point(|&o| o <= screen_row)
+        .saturating_sub(1)
+        .min(last)
+}
+
 fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
     let t = theme::current();
     terminal.draw(|frame| {
@@ -542,34 +593,32 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                 let view_h = chunks[1].height as usize;
                 let width = chunks[1].width as usize;
                 app.diff_viewport_height = view_h.max(1);
+                // Leave room for the cursor mark and the scrollbar.
+                let wrap_width = app.wrap.then(|| width.saturating_sub(2));
+                app.diff_offsets = diff_offsets(&app.diff_rows, wrap_width);
                 scroll_to_cursor(app);
 
-                let diff_text: Vec<Line<'static>> = app
-                    .diff_rows
+                let first = row_at(&app.diff_offsets, app.diff_scroll);
+                let skip = app.diff_scroll - app.diff_offsets[first];
+                let cursor = app.diff_cursor;
+                let diff_text: Vec<Line<'static>> = app.diff_rows[first..]
                     .iter()
-                    .enumerate()
-                    .skip(app.diff_scroll)
-                    .take(view_h)
-                    .map(|(i, row)| {
-                        let selected = i == app.diff_cursor;
-                        let line = match row {
-                            diff::DiffRow::Gap {
-                                lo,
-                                hi,
-                                context,
-                                bar,
-                            } => gap_line(*lo, *hi, context, *bar, selected),
-                            diff::DiffRow::Line(l) => l.clone(),
-                        };
-                        screen_row(line, selected, width)
+                    .zip(first..)
+                    .flat_map(|(row, i)| {
+                        let selected = i == cursor;
+                        diff_row_lines(row, selected, wrap_width)
+                            .into_iter()
+                            .map(move |line| screen_row(line, selected, width))
                     })
+                    .skip(skip)
+                    .take(view_h)
                     .collect();
 
                 let para = Paragraph::new(diff_text);
                 frame.render_widget(para, chunks[1]);
 
                 // Scrollbar
-                let content_len = app.diff_rows.len();
+                let content_len = app.diff_offsets.last().copied().unwrap_or(0);
                 if content_len > view_h {
                     let mut sb_state = ScrollbarState::new(content_len.saturating_sub(view_h))
                         .position(app.diff_scroll);
@@ -720,6 +769,8 @@ fn main() -> io::Result<()> {
         diff_rows: Vec::new(),
         diff_scroll: 0,
         diff_cursor: 0,
+        diff_offsets: vec![0],
+        wrap: true,
         expansions: HashMap::new(),
         diff_viewport_height: 24,
         watch_error: None,
@@ -986,6 +1037,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
                     }
                 }
 
+                KeyCode::Char('w') => app.wrap = !app.wrap,
+
                 KeyCode::Char('e') => {
                     if let Some(file) = selected_file(app) {
                         return KeyAction::OpenEditor(file.path.clone());
@@ -1031,22 +1084,26 @@ fn first_gap_or_change(rows: &[diff::DiffRow]) -> usize {
     rows.iter().position(|r| r.gap().is_some()).unwrap_or(0)
 }
 
+/// Keeps the cursor on a row; `draw` brings the viewport back in range.
 fn clamp_diff_position(app: &mut App) {
     let last = app.diff_rows.len().saturating_sub(1);
     app.diff_cursor = app.diff_cursor.min(last);
-    app.diff_scroll = app.diff_scroll.min(last);
 }
 
-/// Adjusts the viewport so the cursor stays visible.
+/// Adjusts the viewport so the cursor's row is visible, or, if it is taller
+/// than the viewport, its start.
 fn scroll_to_cursor(app: &mut App) {
     let h = app.diff_viewport_height.max(1);
-    let max_scroll = app.diff_rows.len().saturating_sub(h);
-    if app.diff_cursor < app.diff_scroll {
-        app.diff_scroll = app.diff_cursor;
-    } else if app.diff_cursor >= app.diff_scroll + h {
-        app.diff_scroll = app.diff_cursor + 1 - h;
+    let offsets = &app.diff_offsets;
+    let total = offsets.last().copied().unwrap_or(0);
+    let top = offsets.get(app.diff_cursor).copied().unwrap_or(0);
+    let bottom = offsets.get(app.diff_cursor + 1).copied().unwrap_or(top + 1);
+    if top < app.diff_scroll {
+        app.diff_scroll = top;
+    } else if bottom > app.diff_scroll + h {
+        app.diff_scroll = (bottom - h).min(top);
     }
-    app.diff_scroll = app.diff_scroll.min(max_scroll);
+    app.diff_scroll = app.diff_scroll.min(total.saturating_sub(h));
 }
 
 fn expand_at_cursor(app: &mut App, dir: diff::ExpandDir) {
@@ -1092,17 +1149,19 @@ fn open_diff(app: &mut App) {
     }
 }
 
-/// Moves cursor and viewport together, like a pager.
+/// Moves cursor and viewport together by `delta` screen rows, like a pager.
 fn page_diff(app: &mut App, delta: isize) {
     let last = app.diff_rows.len().saturating_sub(1);
-    let step = delta.unsigned_abs();
-    if delta < 0 {
-        app.diff_cursor = app.diff_cursor.saturating_sub(step);
-        app.diff_scroll = app.diff_scroll.saturating_sub(step);
+    let top = app.diff_offsets.get(app.diff_cursor).copied().unwrap_or(0);
+    let target = row_at(&app.diff_offsets, top.saturating_add_signed(delta));
+    app.diff_cursor = if delta > 0 {
+        // Step off a wrapped row taller than `delta`, or the viewport would
+        // snap back to it.
+        target.max(app.diff_cursor + 1).min(last)
     } else {
-        app.diff_cursor = (app.diff_cursor + step).min(last);
-        app.diff_scroll += step;
-    }
+        target
+    };
+    app.diff_scroll = app.diff_scroll.saturating_add_signed(delta);
 }
 
 /// Expands the bar under the cursor in its own direction (↓, ↑ or all).
@@ -1145,9 +1204,9 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> KeyAction {
                 let Some(row) = content_row else {
                     return KeyAction::None;
                 };
-                let idx = app.diff_scroll + row;
-                if idx < app.diff_rows.len() {
-                    app.diff_cursor = idx;
+                let screen_row = app.diff_scroll + row;
+                if screen_row < app.diff_offsets.last().copied().unwrap_or(0) {
+                    app.diff_cursor = row_at(&app.diff_offsets, screen_row);
                     expand_bar_at_cursor(app);
                 }
             }
@@ -1184,6 +1243,15 @@ mod tests {
         // Fully staged since: falls back to the other section.
         assert_eq!(state.find_index("b.rs", true), Some(1));
         assert_eq!(state.find_index("gone.rs", false), None);
+    }
+
+    #[test]
+    fn row_at_maps_screen_rows_to_wrapped_rows() {
+        // Rows of height 1, 3 and 2.
+        let offsets = [0, 1, 4, 6];
+        let rows: Vec<usize> = (0..8).map(|r| row_at(&offsets, r)).collect();
+        assert_eq!(rows, vec![0, 1, 1, 1, 2, 2, 2, 2]);
+        assert_eq!(row_at(&[0], 3), 0);
     }
 
     #[test]

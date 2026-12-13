@@ -54,6 +54,7 @@ Pick a color theme with `--theme <name>`, or set `DRIFT_THEME` in your shell pro
 | `a` | on an expand bar: show the whole hidden region |
 | `J` / `K` | on an expand bar: show 20 more lines down / up |
 | `x` | collapse everything back to the default context |
+| `w` | toggle wrapping of long lines (on by default) |
 | `Ctrl+d` / `Ctrl+u` | half page down/up |
 | `Ctrl+f` / `Ctrl+b` | full page down/up |
 | `PageDown` / `PageUp` | full page down/up |
