@@ -6,10 +6,11 @@
 //! revealed lines are tracked by their new-side line number so they survive a
 //! refresh on a best-effort basis.
 //!
-//! Rendering rebuilds a valid unified diff from the hunks plus revealed context,
-//! with correct `@@` headers, so it can still be piped through `delta`.
+//! Rendering splits the hunks plus revealed context into segments, runs of
+//! lines shown together, with collapsed gaps between them.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -23,10 +24,6 @@ use crate::theme;
 
 /// Number of lines revealed by one expand step.
 pub const EXPAND_STEP: usize = 20;
-
-/// Sentinel placed in synthetic hunk headers so the matching line can be found
-/// in delta's output and replaced by a gap row (or dropped).
-const SENTINEL: &str = "DRIFT-SEG-7f3a-";
 
 /// Which way a gap bar expands. A large gap between two hunks gets two bars: a
 /// `Down` bar under the hunk above and an `Up` bar over the hunk below.
@@ -102,9 +99,7 @@ fn gap_rows(lo: usize, hi: usize, context: String, n: usize) -> Vec<DiffRow> {
 
 #[derive(Debug, Clone)]
 struct Hunk {
-    /// Half-open 1-based ranges.
-    old_s: usize,
-    old_e: usize,
+    /// Half-open 1-based range of new-side lines.
     new_s: usize,
     new_e: usize,
     /// Function context git prints after the second `@@`.
@@ -129,11 +124,9 @@ fn parse_hunk_header(line: &str) -> Option<Hunk> {
     let rest = line.strip_prefix("@@ ")?;
     let (ranges, context) = rest.split_once(" @@")?;
     let mut parts = ranges.split_whitespace();
-    let (old_s, old_e) = parse_range(parts.next()?)?;
+    parse_range(parts.next()?)?;
     let (new_s, new_e) = parse_range(parts.next()?)?;
     Some(Hunk {
-        old_s,
-        old_e,
         new_s,
         new_e,
         context: context.trim().to_string(),
@@ -183,33 +176,24 @@ enum Item<'a> {
         context: String,
     },
     Ctx {
-        old: usize,
         new: usize,
         text: &'a str,
     },
     Hunk(&'a Hunk),
 }
 
-/// A contiguous run of displayed diff lines, rendered as one synthetic hunk.
+/// A contiguous run of displayed diff lines.
 struct Segment {
-    header: String,
+    /// Lines with their ` `/`+`/`-`/`\` prefix.
     lines: Vec<String>,
     /// First new-side line number covered by this segment.
     new_s: usize,
 }
 
-fn fmt_range(start: usize, len: usize) -> String {
-    if len == 0 {
-        format!("{},0", start.saturating_sub(1))
-    } else {
-        format!("{start},{len}")
-    }
-}
-
-fn build_segment(items: &[Item], id: usize) -> Segment {
-    let (old_s, new_s) = match items[0] {
-        Item::Ctx { old, new, .. } => (old, new),
-        Item::Hunk(h) => (h.old_s, h.new_s),
+fn build_segment(items: &[Item]) -> Segment {
+    let new_s = match items[0] {
+        Item::Ctx { new, .. } => new,
+        Item::Hunk(h) => h.new_s,
         Item::Hidden { .. } => unreachable!(),
     };
     let mut lines = Vec::new();
@@ -220,32 +204,12 @@ fn build_segment(items: &[Item], id: usize) -> Segment {
             Item::Hidden { .. } => unreachable!(),
         }
     }
-    let (mut old_len, mut new_len) = (0, 0);
-    for l in &lines {
-        match l.as_bytes().first() {
-            Some(b'+') => new_len += 1,
-            Some(b'-') => old_len += 1,
-            Some(b'\\') => {}
-            _ => {
-                old_len += 1;
-                new_len += 1;
-            }
-        }
-    }
-    Segment {
-        header: format!(
-            "@@ -{} +{} @@ {SENTINEL}{id}",
-            fmt_range(old_s, old_len),
-            fmt_range(new_s, new_len)
-        ),
-        lines,
-        new_s,
-    }
+    Segment { lines, new_s }
 }
 
-/// Element of the final layout: either a segment (by index) or a gap.
+/// Element of the final layout: either a segment or a gap.
 enum Block {
-    Segment(usize),
+    Segment(Segment),
     Gap {
         lo: usize,
         hi: usize,
@@ -253,75 +217,58 @@ enum Block {
     },
 }
 
-fn layout<'a>(
-    hunks: &'a [Hunk],
-    content: &'a [String],
-    revealed: &BTreeSet<usize>,
-) -> (Vec<Segment>, Vec<Block>) {
+fn layout<'a>(hunks: &'a [Hunk], content: &'a [String], revealed: &BTreeSet<usize>) -> Vec<Block> {
     let n = content.len();
     let mut items: Vec<Item<'a>> = Vec::new();
 
-    let push_gap =
-        |items: &mut Vec<Item<'a>>, lo: usize, hi: usize, offset: isize, context: &str| {
-            let hi = hi.min(n + 1);
-            let mut run_start: Option<usize> = None;
-            for line in lo..hi {
-                if revealed.contains(&line) {
-                    if let Some(rs) = run_start.take() {
-                        items.push(Item::Hidden {
-                            lo: rs,
-                            hi: line,
-                            context: context.to_string(),
-                        });
-                    }
-                    items.push(Item::Ctx {
-                        old: (line as isize + offset) as usize,
-                        new: line,
-                        text: content[line - 1].as_str(),
+    let push_gap = |items: &mut Vec<Item<'a>>, lo: usize, hi: usize, context: &str| {
+        let hi = hi.min(n + 1);
+        let mut run_start: Option<usize> = None;
+        for line in lo..hi {
+            if revealed.contains(&line) {
+                if let Some(rs) = run_start.take() {
+                    items.push(Item::Hidden {
+                        lo: rs,
+                        hi: line,
+                        context: context.to_string(),
                     });
-                } else if run_start.is_none() {
-                    run_start = Some(line);
                 }
-            }
-            if let Some(rs) = run_start
-                && rs < hi
-            {
-                items.push(Item::Hidden {
-                    lo: rs,
-                    hi,
-                    context: context.to_string(),
+                items.push(Item::Ctx {
+                    new: line,
+                    text: content[line - 1].as_str(),
                 });
+            } else if run_start.is_none() {
+                run_start = Some(line);
             }
-        };
+        }
+        if let Some(rs) = run_start
+            && rs < hi
+        {
+            items.push(Item::Hidden {
+                lo: rs,
+                hi,
+                context: context.to_string(),
+            });
+        }
+    };
 
     let mut prev: Option<&Hunk> = None;
     for h in hunks {
-        let (lo, offset) = match prev {
-            Some(p) => (p.new_e, p.old_e as isize - p.new_e as isize),
-            None => (1, h.old_s as isize - h.new_s as isize),
-        };
-        push_gap(&mut items, lo, h.new_s, offset, &h.context);
+        let lo = prev.map_or(1, |p| p.new_e);
+        push_gap(&mut items, lo, h.new_s, &h.context);
         items.push(Item::Hunk(h));
         prev = Some(h);
     }
     if let Some(p) = prev {
-        push_gap(
-            &mut items,
-            p.new_e,
-            n + 1,
-            p.old_e as isize - p.new_e as isize,
-            "",
-        );
+        push_gap(&mut items, p.new_e, n + 1, "");
     }
 
-    let mut segments = Vec::new();
     let mut blocks = Vec::new();
     let mut run: Vec<Item> = Vec::new();
     for item in items {
         if let Item::Hidden { lo, hi, context } = item {
             if !run.is_empty() {
-                segments.push(build_segment(&run, segments.len()));
-                blocks.push(Block::Segment(segments.len() - 1));
+                blocks.push(Block::Segment(build_segment(&run)));
                 run.clear();
             }
             blocks.push(Block::Gap { lo, hi, context });
@@ -330,10 +277,9 @@ fn layout<'a>(
         }
     }
     if !run.is_empty() {
-        segments.push(build_segment(&run, segments.len()));
-        blocks.push(Block::Segment(segments.len() - 1));
+        blocks.push(Block::Segment(build_segment(&run)));
     }
-    (segments, blocks)
+    blocks
 }
 
 fn colorize(line: &str) -> Line<'static> {
@@ -353,9 +299,11 @@ fn colorize(line: &str) -> Line<'static> {
     }
 }
 
+/// bat's syntaxes: many more languages than syntect's defaults (TOML,
+/// TypeScript, Dockerfile, ...).
 fn syntax_set() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
-    SET.get_or_init(SyntaxSet::load_defaults_newlines)
+    SET.get_or_init(two_face::syntax::extra_newlines)
 }
 
 /// The syntect theme named by the active drift theme. Themes without one still
@@ -418,10 +366,147 @@ fn highlight(hl: &mut HighlightLines, code: &str, bg: Option<Color>) -> Vec<Span
         .collect()
 }
 
-/// Renders a segment for the plain (non-delta) view: a gutter holding the line
-/// number in the new file (blank for removed lines), then syntax-highlighted
-/// code. Like delta, old and new sides keep separate highlighter state so
-/// multi-line constructs stay correct on both.
+/// How alike a removed line and its paired added line must be, as a share of
+/// matching tokens, before their changed words are emphasized. Below this the
+/// whole line has changed and emphasis would only be noise.
+const MIN_LINE_SIMILARITY: f32 = 0.5;
+
+/// Splits a line into words, runs of whitespace and single punctuation
+/// characters, so `foo(bar)` -> `foo(baz)` marks only `baz`.
+fn tokens(s: &str) -> Vec<&str> {
+    let class = |c: char| {
+        if c.is_alphanumeric() || c == '_' {
+            0
+        } else if c.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut prev = None;
+    for (i, c) in s.char_indices() {
+        let k = class(c);
+        if i > start && (k == 2 || prev != Some(k)) {
+            out.push(&s[start..i]);
+            start = i;
+        }
+        prev = Some(k);
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+type Ranges = Vec<Range<usize>>;
+
+/// Byte ranges of what differs between a removed line and the added line it
+/// was replaced by, on the old and the new side. `None` when the lines are too
+/// different to compare.
+fn changed_words(old: &str, new: &str) -> Option<(Ranges, Ranges)> {
+    let (a, b) = (tokens(old), tokens(new));
+    let ops = similar::capture_diff_slices(similar::Algorithm::Myers, &a, &b);
+    if similar::diff_ratio(&ops, a.len(), b.len()) < MIN_LINE_SIMILARITY {
+        return None;
+    }
+    let offsets = |toks: &[&str]| {
+        let mut v = vec![0];
+        v.extend(toks.iter().scan(0, |pos, t| {
+            *pos += t.len();
+            Some(*pos)
+        }));
+        v
+    };
+    let (oa, ob) = (offsets(&a), offsets(&b));
+    let push = |ranges: &mut Ranges, r: Range<usize>| match ranges.last_mut() {
+        _ if r.is_empty() => {}
+        Some(last) if last.end == r.start => last.end = r.end,
+        _ => ranges.push(r),
+    };
+    let (mut old_ranges, mut new_ranges) = (Vec::new(), Vec::new());
+    for op in &ops {
+        if op.tag() == similar::DiffTag::Equal {
+            continue;
+        }
+        let (o, n) = (op.old_range(), op.new_range());
+        push(&mut old_ranges, oa[o.start]..oa[o.end]);
+        push(&mut new_ranges, ob[n.start]..ob[n.end]);
+    }
+    Some((old_ranges, new_ranges))
+}
+
+/// Changed-word ranges for each line of a segment (by index, prefix
+/// excluded). Each run of removed lines directly followed by added lines is
+/// paired up line by line; unpaired lines get none.
+fn word_changes(lines: &[String]) -> Vec<Ranges> {
+    let mut out = vec![Vec::new(); lines.len()];
+    let run_end = |from: usize, prefix: char| {
+        (from..lines.len())
+            .find(|&i| !lines[i].starts_with(prefix))
+            .unwrap_or(lines.len())
+    };
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let adds = run_end(i, '-');
+        let end = run_end(adds, '+');
+        for k in 0..(adds - i).min(end - adds) {
+            let (old, new) = (i + k, adds + k);
+            if let Some((o, n)) = changed_words(&lines[old][1..], &lines[new][1..]) {
+                out[old] = o;
+                out[new] = n;
+            }
+        }
+        i = end;
+    }
+    out
+}
+
+/// Restyles the parts of `spans` inside `ranges` (sorted byte offsets into the
+/// spans' joined text), splitting spans where a range starts or ends.
+fn emphasize(
+    spans: Vec<Span<'static>>,
+    ranges: &[Range<usize>],
+    emph: impl Fn(Style) -> Style,
+) -> Vec<Span<'static>> {
+    if ranges.is_empty() {
+        return spans;
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    for span in spans {
+        let text = span.content.as_ref();
+        let end = pos + text.len();
+        let mut cuts = vec![pos, end];
+        cuts.extend(
+            ranges
+                .iter()
+                .flat_map(|r| [r.start, r.end])
+                .filter(|&c| c > pos && c < end),
+        );
+        cuts.sort_unstable();
+        for w in cuts.windows(2) {
+            let inside = ranges.iter().any(|r| r.contains(&w[0]));
+            let style = if inside { emph(span.style) } else { span.style };
+            out.push(Span::styled(
+                text[w[0] - pos..w[1] - pos].to_string(),
+                style,
+            ));
+        }
+        pos = end;
+    }
+    out
+}
+
+/// Renders a segment: a gutter holding the line number in the new file (blank
+/// for removed lines), then syntax-highlighted code, with the changed words of
+/// a modified line emphasized. Old and new sides keep separate highlighter
+/// state so multi-line constructs stay correct on both.
 fn number_segment(seg: &Segment, width: usize, syntax: &SyntaxReference) -> Vec<Line<'static>> {
     let t = theme::current();
     let gutter_style = Style::default().fg(t.dim);
@@ -429,23 +514,40 @@ fn number_segment(seg: &Segment, width: usize, syntax: &SyntaxReference) -> Vec<
         let st = Style::default().fg(fg);
         bg.map_or(st, |bg| st.bg(bg))
     };
+    // Themes without emphasis backgrounds make changed words bold instead.
+    let emph = |fg: Color, bg: Option<Color>| {
+        move |st: Style| match bg {
+            Some(bg) => st.bg(bg),
+            None => st.fg(fg).add_modifier(Modifier::BOLD),
+        }
+    };
+    let changes = word_changes(&seg.lines);
     let mut old_hl = HighlightLines::new(syntax, syntax_theme());
     let mut new_hl = HighlightLines::new(syntax, syntax_theme());
     let mut new = seg.new_s;
     seg.lines
         .iter()
-        .map(|l| {
+        .zip(&changes)
+        .map(|(l, changed)| {
             let (prefix, code) = l.split_at(l.chars().next().map_or(0, char::len_utf8));
             let (number, prefix_style, body) = match prefix {
                 "+" => (
                     Some(new),
                     line_style(t.added, t.add_bg),
-                    highlight(&mut new_hl, code, t.add_bg),
+                    emphasize(
+                        highlight(&mut new_hl, code, t.add_bg),
+                        changed,
+                        emph(t.added, t.add_emph_bg),
+                    ),
                 ),
                 "-" => (
                     None,
                     line_style(t.removed, t.del_bg),
-                    highlight(&mut old_hl, code, t.del_bg),
+                    emphasize(
+                        highlight(&mut old_hl, code, t.del_bg),
+                        changed,
+                        emph(t.removed, t.del_emph_bg),
+                    ),
                 ),
                 "\\" => (
                     None,
@@ -479,41 +581,20 @@ fn number_segment(seg: &Segment, width: usize, syntax: &SyntaxReference) -> Vec<
         .collect()
 }
 
-/// Gutter width that fits every line number in `segments`.
-fn number_width(segments: &[Segment]) -> usize {
-    let max = segments
+/// Gutter width that fits every line number in `blocks`.
+fn number_width(blocks: &[Block]) -> usize {
+    let max = blocks
         .iter()
-        .map(|s| s.new_s + s.lines.len())
+        .filter_map(|b| match b {
+            Block::Segment(s) => Some(s.new_s + s.lines.len()),
+            Block::Gap { .. } => None,
+        })
         .max()
         .unwrap_or(1);
     max.to_string().len()
 }
 
-fn run_delta(input: &str, number_width: usize) -> Option<Vec<Line<'static>>> {
-    use std::io::Write;
-    use std::process::Stdio;
-    let mut child = Command::new("delta")
-        .args([
-            "--hunk-header-style",
-            "raw",
-            "--hunk-header-decoration-style",
-            "none",
-        ])
-        .args(theme::current().delta_args(number_width))
-        .env("COLORTERM", "truecolor")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input.as_bytes());
-    }
-    let out = child.wait_with_output().ok()?;
-    ansi_to_tui::IntoText::into_text(&out.stdout)
-        .ok()
-        .map(|t| t.lines)
-}
-
+#[cfg(test)]
 fn line_text(line: &Line) -> String {
     line.spans.iter().map(|s| s.content.as_ref()).collect()
 }
@@ -545,7 +626,6 @@ pub fn render(
     path: &str,
     staged: bool,
     untracked: bool,
-    use_delta: bool,
     revealed: &BTreeSet<usize>,
 ) -> Vec<DiffRow> {
     let raw = git_diff(path, staged, untracked);
@@ -553,70 +633,19 @@ pub fn render(
 
     // Nothing to expand (binary, mode change, empty): show it as-is.
     if hunks.is_empty() {
-        let lines = if use_delta && !raw.is_empty() {
-            run_delta(&raw, 4).unwrap_or_else(|| raw.lines().map(colorize).collect())
-        } else {
-            raw.lines().map(colorize).collect()
-        };
-        return lines.into_iter().map(DiffRow::Line).collect();
+        return raw.lines().map(|l| DiffRow::Line(colorize(l))).collect();
     }
 
     let content = new_side_content(path, staged);
-    let (segments, blocks) = layout(&hunks, &content, revealed);
+    let blocks = layout(&hunks, &content, revealed);
+    let width = number_width(&blocks);
+    let syntax = syntax_for(path);
 
-    // Styled lines per segment, keyed by segment index.
-    let mut seg_lines: Vec<Vec<Line<'static>>> = vec![Vec::new(); segments.len()];
-    let mut preamble: Vec<Line<'static>> = Vec::new();
-
-    let mut patch = header.join("\n");
-    for s in &segments {
-        patch.push('\n');
-        patch.push_str(&s.header);
-        for l in &s.lines {
-            patch.push('\n');
-            patch.push_str(l);
-        }
-    }
-    patch.push('\n');
-
-    let width = number_width(&segments);
-    let delta_out = if use_delta {
-        run_delta(&patch, width)
-    } else {
-        None
-    };
-    match delta_out {
-        Some(lines) => {
-            let mut current: Option<usize> = None;
-            for line in lines {
-                let text = line_text(&line);
-                if text.starts_with("@@")
-                    && let Some(pos) = text.find(SENTINEL)
-                    && let Ok(id) = text[pos + SENTINEL.len()..].trim().parse::<usize>()
-                    && id < segments.len()
-                {
-                    current = Some(id);
-                    continue;
-                }
-                match current {
-                    Some(id) => seg_lines[id].push(line),
-                    None => preamble.push(line),
-                }
-            }
-        }
-        None => {
-            preamble = header.iter().map(|l| colorize(l)).collect();
-            for (i, s) in segments.iter().enumerate() {
-                seg_lines[i] = number_segment(s, width, syntax_for(path));
-            }
-        }
-    }
-
-    let mut rows: Vec<DiffRow> = preamble.into_iter().map(DiffRow::Line).collect();
+    let mut rows: Vec<DiffRow> = header.iter().map(|l| DiffRow::Line(colorize(l))).collect();
     for block in blocks {
         match block {
-            Block::Segment(i) => rows.extend(
-                std::mem::take(&mut seg_lines[i])
+            Block::Segment(seg) => rows.extend(
+                number_segment(&seg, width, syntax)
                     .into_iter()
                     .map(DiffRow::Line),
             ),
@@ -656,6 +685,21 @@ mod tests {
 @@ -7,7 +7,7 @@ ctx1\n line 7\n line 8\n line 9\n-line 10\n+changed\n line 11\n line 12\n line 13\n\
 @@ -57,7 +57,7 @@ ctx2\n line 57\n line 58\n line 59\n-line 60\n+changed\n line 61\n line 62\n line 63\n";
 
+    fn segments(blocks: &[Block]) -> Vec<&Segment> {
+        blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Segment(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// First new-side line and number of lines.
+    fn span(s: &Segment) -> (usize, usize) {
+        (s.new_s, s.lines.len())
+    }
+
     fn gaps(blocks: &[Block]) -> Vec<(usize, usize)> {
         blocks
             .iter()
@@ -669,10 +713,11 @@ mod tests {
     #[test]
     fn collapsed_gaps() {
         let (_, hunks) = parse_diff(RAW);
-        let (segs, blocks) = layout(&hunks, &content(100), &BTreeSet::new());
+        let blocks = layout(&hunks, &content(100), &BTreeSet::new());
+        let segs = segments(&blocks);
         assert_eq!(segs.len(), 2);
         assert_eq!(gaps(&blocks), vec![(1, 7), (14, 57), (64, 101)]);
-        assert_eq!(segs[0].header, format!("@@ -7,7 +7,7 @@ {SENTINEL}0"));
+        assert_eq!(span(segs[0]), (7, 8));
     }
 
     #[test]
@@ -680,9 +725,10 @@ mod tests {
         let (_, hunks) = parse_diff(RAW);
         let mut rev = BTreeSet::new();
         expand(&mut rev, 14, 57, ExpandDir::Down);
-        let (segs, blocks) = layout(&hunks, &content(100), &rev);
+        let blocks = layout(&hunks, &content(100), &rev);
+        let segs = segments(&blocks);
         assert_eq!(gaps(&blocks), vec![(1, 7), (34, 57), (64, 101)]);
-        assert_eq!(segs[0].header, format!("@@ -7,27 +7,27 @@ {SENTINEL}0"));
+        assert_eq!(span(segs[0]), (7, 28));
         assert_eq!(segs[0].lines.last().unwrap(), " line 33");
     }
 
@@ -691,20 +737,21 @@ mod tests {
         let (_, hunks) = parse_diff(RAW);
         let mut rev = BTreeSet::new();
         expand(&mut rev, 14, 57, ExpandDir::Up);
-        let (segs, blocks) = layout(&hunks, &content(100), &rev);
+        let blocks = layout(&hunks, &content(100), &rev);
         assert_eq!(gaps(&blocks), vec![(1, 7), (14, 37), (64, 101)]);
-        assert_eq!(segs[1].header, format!("@@ -37,27 +37,27 @@ {SENTINEL}1"));
+        assert_eq!(span(segments(&blocks)[1]), (37, 28));
 
         expand(&mut rev, 14, 37, ExpandDir::All);
-        let (segs, blocks) = layout(&hunks, &content(100), &rev);
+        let blocks = layout(&hunks, &content(100), &rev);
+        let segs = segments(&blocks);
         assert_eq!(segs.len(), 1);
         assert_eq!(gaps(&blocks), vec![(1, 7), (64, 101)]);
-        assert_eq!(segs[0].header, format!("@@ -7,57 +7,57 @@ {SENTINEL}0"));
+        assert_eq!(span(segs[0]), (7, 59));
     }
 
     #[test]
-    fn offsets_with_insertions() {
-        // Two lines inserted after line 10; a gap after that has an old/new offset of -2.
+    fn reveal_after_insertions() {
+        // Two lines inserted after line 10; revealed lines come from the new side.
         let raw = "@@ -8,6 +8,8 @@\n line 8\n line 9\n line 10\n+new a\n+new b\n line 11\n line 12\n line 13\n";
         let mut c = content(10);
         c.extend(["new a".into(), "new b".into()]);
@@ -712,8 +759,9 @@ mod tests {
         let (_, hunks) = parse_diff(raw);
         let mut rev = BTreeSet::new();
         expand(&mut rev, 16, 33, ExpandDir::Down);
-        let (segs, _) = layout(&hunks, &c, &rev);
-        assert_eq!(segs[0].header, format!("@@ -8,23 +8,25 @@ {SENTINEL}0"));
+        let blocks = layout(&hunks, &c, &rev);
+        let segs = segments(&blocks);
+        assert_eq!(span(segs[0]), (8, 25));
         assert_eq!(segs[0].lines.last().unwrap(), " line 30");
     }
 
@@ -721,13 +769,16 @@ mod tests {
     fn plain_view_line_numbers() {
         let raw = "@@ -8,6 +8,7 @@\n line 8\n-line 9\n+nine\n+nine b\n line 10\n";
         let (_, hunks) = parse_diff(raw);
-        let (segs, _) = layout(&hunks, &content(20), &BTreeSet::new());
-        let width = number_width(&segs);
-        let texts: Vec<String> =
-            number_segment(&segs[0], width, syntax_set().find_syntax_plain_text())
-                .iter()
-                .map(line_text)
-                .collect();
+        let blocks = layout(&hunks, &content(20), &BTreeSet::new());
+        let width = number_width(&blocks);
+        let texts: Vec<String> = number_segment(
+            segments(&blocks)[0],
+            width,
+            syntax_set().find_syntax_plain_text(),
+        )
+        .iter()
+        .map(line_text)
+        .collect();
         assert_eq!(
             texts,
             vec![
@@ -773,8 +824,75 @@ mod tests {
         let raw = "@@ -5,1 +4,0 @@\n-gone\n";
         let (_, hunks) = parse_diff(raw);
         assert_eq!((hunks[0].new_s, hunks[0].new_e), (5, 5));
-        let (segs, blocks) = layout(&hunks, &content(9), &BTreeSet::new());
-        assert_eq!(segs[0].header, format!("@@ -5,1 +4,0 @@ {SENTINEL}0"));
+        let blocks = layout(&hunks, &content(9), &BTreeSet::new());
+        assert_eq!(span(segments(&blocks)[0]), (5, 1));
         assert_eq!(gaps(&blocks), vec![(1, 5), (5, 10)]);
+    }
+
+    #[test]
+    fn highlights_more_languages() {
+        for path in ["Cargo.toml", "app.ts", "Dockerfile"] {
+            assert_ne!(syntax_for(path).name, "Plain Text", "{path}");
+        }
+    }
+
+    #[test]
+    fn tokens_split_words_and_punctuation() {
+        assert_eq!(
+            tokens("foo(bar_1, x)  y"),
+            vec!["foo", "(", "bar_1", ",", " ", "x", ")", "  ", "y"]
+        );
+    }
+
+    #[test]
+    fn changed_words_marks_only_the_difference() {
+        let (old, new) = changed_words("let x = foo(bar);", "let x = foo(baz);").unwrap();
+        assert_eq!(old, vec![12..15]);
+        assert_eq!(new, vec![12..15]);
+        // Adjacent changed tokens merge into one range.
+        let (_, new) = changed_words("a b c d", "a b x y d").unwrap();
+        assert_eq!(new, vec![4..7]);
+        // Nothing in common: no emphasis.
+        assert!(changed_words("fn main() {", "    let total = 0;").is_none());
+    }
+
+    #[test]
+    fn word_changes_pair_removed_and_added_runs() {
+        let lines: Vec<String> = [
+            " ctx",
+            "-one two",
+            "-three four",
+            "+one 2",
+            "+three 4",
+            "+extra",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let changes = word_changes(&lines);
+        assert_eq!(changes[1], vec![4..7]);
+        assert_eq!(changes[3], vec![4..5]);
+        assert_eq!(changes[2], vec![6..10]);
+        assert_eq!(changes[4], vec![6..7]);
+        assert!(changes[0].is_empty() && changes[5].is_empty());
+    }
+
+    #[test]
+    fn emphasize_splits_spans() {
+        let spans = vec![Span::raw("let "), Span::raw("x = 1;")];
+        let out = emphasize(spans, &[2..4, 4..6], |s| s.add_modifier(Modifier::BOLD));
+        let parts: Vec<(&str, bool)> = out
+            .iter()
+            .map(|s| {
+                (
+                    s.content.as_ref(),
+                    s.style.add_modifier.contains(Modifier::BOLD),
+                )
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            vec![("le", false), ("t ", true), ("x ", true), ("= 1;", false)]
+        );
     }
 }
