@@ -1,0 +1,6 @@
+# Pinned so a new clippy release cannot turn `-D warnings` red on an unchanged tree.
+# Bump deliberately: change this line and fix what the new clippy reports.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
