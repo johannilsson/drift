@@ -6,8 +6,7 @@
   `-D warnings`.
 
 ## Rust style
-`[lints]` in `Cargo.toml` checks the mechanical rules. These are the ones it cannot check.
-Some older code predates them; new code, and code you change anyway, follows them:
+`[lints]` in `Cargo.toml` checks the mechanical rules. These are the ones it cannot check:
 - Types hold only what can be true. When some fields apply to only some kinds, use an enum
   with a variant per kind (`DiffRow`), not fields that other kinds leave empty or fill with
   a default.
