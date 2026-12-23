@@ -4,6 +4,7 @@ mod diff;
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, stdout};
+use std::ops::Range;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
@@ -18,14 +19,14 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
+use ratatui::{Frame, Terminal};
 
 mod status;
 mod theme;
@@ -37,29 +38,122 @@ use status::fetch_git_state;
 // Domain types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq)]
-enum FileStatus {
+/// Where the list shows a file. A partially staged file is in two sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Section {
+    Staged,
+    Unstaged,
+    Untracked,
+}
+
+impl Section {
+    /// In the order the list shows them.
+    const ALL: [Section; 3] = [Section::Staged, Section::Unstaged, Section::Untracked];
+
+    fn label(self) -> &'static str {
+        match self {
+            Section::Staged => "Staged",
+            Section::Unstaged => "Unstaged",
+            Section::Untracked => "Untracked",
+        }
+    }
+
+    /// Stands before the section's file count in the title bar.
+    fn count_mark(self) -> char {
+        match self {
+            Section::Staged => '+',
+            Section::Unstaged => '!',
+            Section::Untracked => '?',
+        }
+    }
+
+    fn color(self) -> Color {
+        let t = theme::current();
+        match self {
+            Section::Staged => t.added,
+            Section::Unstaged => t.modified,
+            Section::Untracked => t.untracked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EditKind {
     Modified,
     Added,
     Deleted,
     Renamed,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct LineCounts {
+    added: u32,
+    removed: u32,
+}
+
+/// What git reports about a tracked file's change.
+#[derive(Debug, Clone, Copy)]
+struct Edit {
+    kind: EditKind,
+    lines: LineCounts,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Change {
+    Staged(Edit),
+    Unstaged(Edit),
     Untracked,
 }
 
 #[derive(Debug, Clone)]
 struct ChangedFile {
     path: String,
-    status: FileStatus,
-    staged: bool,
-    added: i32,
-    removed: i32,
+    change: Change,
+}
+
+/// Names one entry of the list, also after git's state was read again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileId {
+    path: String,
+    section: Section,
+}
+
+impl ChangedFile {
+    fn section(&self) -> Section {
+        match self.change {
+            Change::Staged(_) => Section::Staged,
+            Change::Unstaged(_) => Section::Unstaged,
+            Change::Untracked => Section::Untracked,
+        }
+    }
+
+    fn id(&self) -> FileId {
+        FileId {
+            path: self.path.clone(),
+            section: self.section(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 struct GitState {
-    staged: Vec<ChangedFile>,
-    unstaged: Vec<ChangedFile>,
-    untracked: Vec<ChangedFile>,
+    files: Vec<ChangedFile>,
+}
+
+/// One row of the file list.
+#[derive(Clone, Copy)]
+enum ListRow<'a> {
+    Header(Section),
+    File(&'a ChangedFile),
+}
+
+impl<'a> ListRow<'a> {
+    fn file(self) -> Option<&'a ChangedFile> {
+        match self {
+            ListRow::Header(_) => None,
+            ListRow::File(file) => Some(file),
+        }
+    }
 }
 
 fn fetch_branch() -> String {
@@ -73,32 +167,75 @@ fn fetch_branch() -> String {
 }
 
 impl GitState {
-    fn all_files(&self) -> Vec<&ChangedFile> {
-        self.staged
-            .iter()
-            .chain(self.unstaged.iter())
-            .chain(self.untracked.iter())
-            .collect()
+    fn in_section(&self, section: Section) -> impl Iterator<Item = &ChangedFile> {
+        self.files.iter().filter(move |f| f.section() == section)
     }
 
-    fn file_at_index(&self, idx: usize) -> Option<&ChangedFile> {
-        self.all_files().into_iter().nth(idx)
+    /// The list's rows: each section that has files, under its header.
+    fn rows(&self) -> Vec<ListRow<'_>> {
+        let mut rows = Vec::new();
+        for section in Section::ALL {
+            let mut files = self.in_section(section).map(ListRow::File).peekable();
+            if files.peek().is_some() {
+                rows.push(ListRow::Header(section));
+                rows.extend(files);
+            }
+        }
+        rows
     }
 
-    /// Finds the entry for `path` in the given section, or failing that in any
-    /// section (a file that was just staged moves from Unstaged to Staged).
-    fn find_index(&self, path: &str, staged: bool) -> Option<usize> {
-        let files = self.all_files();
-        files
-            .iter()
-            .position(|f| f.path == path && f.staged == staged)
-            .or_else(|| files.iter().position(|f| f.path == path))
+    /// `None` if there is a section header on `row`, or nothing.
+    fn file_at_row(&self, row: usize) -> Option<&ChangedFile> {
+        self.rows().get(row)?.file()
     }
+
+    /// Finds the row of a file, or failing that of its path in any section (a
+    /// file that was just staged moves from Unstaged to Staged).
+    fn find_row(&self, id: &FileId) -> Option<usize> {
+        let rows = self.rows();
+        let find = |wanted: &dyn Fn(&ChangedFile) -> bool| {
+            rows.iter().position(|row| row.file().is_some_and(wanted))
+        };
+        find(&|f| f.path == id.path && f.section() == id.section)
+            .or_else(|| find(&|f| f.path == id.path))
+    }
+}
+
+/// Revealed new-side line numbers of each file's diff.
+type Expansions = HashMap<FileId, BTreeSet<usize>>;
+
+/// Whether long diff lines are wrapped or cut off.
+#[derive(Clone, Copy, PartialEq)]
+enum LongLines {
+    Wrap,
+    Cut,
+}
+
+impl LongLines {
+    fn toggled(self) -> Self {
+        match self {
+            LongLines::Wrap => LongLines::Cut,
+            LongLines::Cut => LongLines::Wrap,
+        }
+    }
+}
+
+/// The open diff, which is that of the file selected in the list.
+struct DiffView {
+    rows: Vec<diff::DiffRow>,
+    /// The row under the cursor.
+    cursor: usize,
+    /// First screen row shown, counting wrapped rows.
+    scroll: usize,
+    /// Where the rows are on screen; set by `draw` for the current width.
+    offsets: RowOffsets,
+    /// Set by `draw`.
+    viewport_height: usize,
 }
 
 enum AppView {
     List,
-    Diff,
+    Diff(DiffView),
 }
 
 struct App {
@@ -106,18 +243,8 @@ struct App {
     branch: String,
     list_state: ListState,
     view: AppView,
-    diff_rows: Vec<diff::DiffRow>,
-    /// First screen row shown, counting wrapped rows.
-    diff_scroll: usize,
-    diff_cursor: usize,
-    /// Screen row each diff row starts at, plus the total at the end; set by
-    /// `draw` for the current width.
-    diff_offsets: Vec<usize>,
-    /// Wrap long diff lines instead of cutting them off.
-    wrap: bool,
-    /// Revealed new-side line numbers per (path, staged).
-    expansions: HashMap<(String, bool), BTreeSet<usize>>,
-    diff_viewport_height: usize,
+    long_lines: LongLines,
+    expansions: Expansions,
     /// Set when the file watcher could not start, so changes won't auto-refresh.
     watch_error: Option<String>,
 }
@@ -135,39 +262,28 @@ pub(crate) fn run_git(args: &[&str]) -> Option<String> {
     }
 }
 
-fn render_diff(app: &App, file: &ChangedFile) -> Vec<diff::DiffRow> {
-    let empty = BTreeSet::new();
-    let revealed = app
-        .expansions
-        .get(&(file.path.clone(), file.staged))
-        .unwrap_or(&empty);
-    let untracked = file.status == FileStatus::Untracked;
-    diff::render(&file.path, file.staged, untracked, revealed)
+fn render_diff(expansions: &Expansions, file: &ChangedFile) -> Vec<diff::DiffRow> {
+    let none = BTreeSet::new();
+    diff::render(file, expansions.get(&file.id()).unwrap_or(&none))
 }
 
 // ---------------------------------------------------------------------------
 // UI helpers
 // ---------------------------------------------------------------------------
 
-fn status_style(status: &FileStatus) -> Style {
+/// The colored letter in front of a file's path.
+fn status_mark(change: Change) -> Span<'static> {
     let t = theme::current();
-    Style::default().fg(match status {
-        FileStatus::Modified => t.modified,
-        FileStatus::Added => t.added,
-        FileStatus::Deleted => t.removed,
-        FileStatus::Renamed => t.renamed,
-        FileStatus::Untracked => t.untracked,
-    })
-}
-
-fn status_char(status: &FileStatus) -> &'static str {
-    match status {
-        FileStatus::Modified => "M",
-        FileStatus::Added => "A",
-        FileStatus::Deleted => "D",
-        FileStatus::Renamed => "R",
-        FileStatus::Untracked => "?",
-    }
+    let (letter, color) = match change {
+        Change::Staged(edit) | Change::Unstaged(edit) => match edit.kind {
+            EditKind::Modified => ("M ", t.modified),
+            EditKind::Added => ("A ", t.added),
+            EditKind::Deleted => ("D ", t.removed),
+            EditKind::Renamed => ("R ", t.renamed),
+        },
+        Change::Untracked => ("? ", t.untracked),
+    };
+    Span::styled(letter, Style::default().fg(color))
 }
 
 /// ` drift  <branch>`: the start of the title bar in both views.
@@ -186,35 +302,16 @@ fn build_title(branch: &str, state: &GitState, watch_error: Option<&str>) -> Lin
     let t = theme::current();
     let mut spans = title_prefix(branch);
 
-    let staged = state.staged.len();
-    let unstaged = state.unstaged.len();
-    let untracked = state.untracked.len();
-
-    if staged > 0 || unstaged > 0 || untracked > 0 {
-        spans.push(Span::raw("  "));
-        if staged > 0 {
+    spans.push(Span::raw(if state.files.is_empty() { " " } else { "  " }));
+    for section in Section::ALL {
+        let count = state.in_section(section).count();
+        if count > 0 {
             spans.push(Span::styled(
-                format!("+{staged}"),
-                Style::default().fg(t.added),
+                format!("{}{count}", section.count_mark()),
+                Style::default().fg(section.color()),
             ));
             spans.push(Span::raw(" "));
         }
-        if unstaged > 0 {
-            spans.push(Span::styled(
-                format!("!{unstaged}"),
-                Style::default().fg(t.modified),
-            ));
-            spans.push(Span::raw(" "));
-        }
-        if untracked > 0 {
-            spans.push(Span::styled(
-                format!("?{untracked}"),
-                Style::default().fg(t.untracked),
-            ));
-            spans.push(Span::raw(" "));
-        }
-    } else {
-        spans.push(Span::raw(" "));
     }
 
     if let Some(err) = watch_error {
@@ -233,200 +330,84 @@ fn build_diff_title(branch: &str, file: Option<&ChangedFile>) -> Line<'static> {
     let mut spans = title_prefix(branch);
     spans.push(Span::raw("  "));
     if let Some(f) = file {
-        spans.extend(file_spans(f, true));
+        spans.extend(file_spans(f, Modifier::BOLD));
     }
     Line::from(spans)
 }
 
 fn build_list_lines(state: &GitState) -> Vec<Line<'static>> {
-    let t = theme::current();
-    let mut items: Vec<Line<'static>> = Vec::new();
-
-    let make_header = |label: &str, color: Color| {
-        Line::from(Span::styled(
-            format!("── {label} "),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ))
-    };
-
-    if !state.staged.is_empty() {
-        items.push(make_header("Staged", t.added));
-        for f in &state.staged {
-            items.push(build_file_item(f));
-        }
+    let rows = state.rows();
+    if rows.is_empty() {
+        let dim = Style::default().fg(theme::current().dim);
+        return vec![Line::from(Span::styled("  No changes detected", dim))];
     }
-
-    if !state.unstaged.is_empty() {
-        items.push(make_header("Unstaged", t.modified));
-        for f in &state.unstaged {
-            items.push(build_file_item(f));
-        }
-    }
-
-    if !state.untracked.is_empty() {
-        items.push(make_header("Untracked", t.untracked));
-        for f in &state.untracked {
-            items.push(build_file_item(f));
-        }
-    }
-
-    if items.is_empty() {
-        items.push(Line::from(Span::styled(
-            "  No changes detected",
-            Style::default().fg(t.dim),
-        )));
-    }
-
-    items
-}
-
-fn build_file_item(f: &ChangedFile) -> Line<'static> {
-    let mut spans = vec![Span::raw(" ")];
-    spans.extend(file_spans(f, false));
-    Line::from(spans)
+    rows.into_iter()
+        .map(|row| match row {
+            ListRow::Header(section) => Line::from(Span::styled(
+                format!("── {} ", section.label()),
+                Style::default()
+                    .fg(section.color())
+                    .add_modifier(Modifier::BOLD),
+            )),
+            ListRow::File(file) => {
+                let mut spans = vec![Span::raw(" ")];
+                spans.extend(file_spans(file, Modifier::empty()));
+                Line::from(spans)
+            }
+        })
+        .collect()
 }
 
 /// Status letter, path and line counts: one file as both views show it.
-fn file_spans(f: &ChangedFile, bold: bool) -> Vec<Span<'static>> {
+fn file_spans(f: &ChangedFile, path_modifier: Modifier) -> Vec<Span<'static>> {
     let t = theme::current();
-    let mut path_style = Style::default().fg(t.text);
-    if bold {
-        path_style = path_style.add_modifier(Modifier::BOLD);
-    }
+    let path_style = Style::default().fg(t.text).add_modifier(path_modifier);
     let mut spans = vec![
-        Span::styled(
-            format!("{} ", status_char(&f.status)),
-            status_style(&f.status),
-        ),
+        status_mark(f.change),
         Span::styled(f.path.clone(), path_style),
     ];
-    if f.added > 0 || f.removed > 0 {
+    if let Change::Staged(edit) | Change::Unstaged(edit) = f.change
+        && edit.lines != LineCounts::default()
+    {
+        let LineCounts { added, removed } = edit.lines;
         spans.push(Span::styled(
-            format!("  +{} -{}", f.added, f.removed),
+            format!("  +{added} -{removed}"),
             Style::default().fg(t.dim),
         ));
     }
     spans
 }
 
-/// Returns None if the visual index points at a section header.
-fn visual_to_file_index(state: &GitState, visual: usize) -> Option<usize> {
-    let mut vi = 0usize;
-    let mut fi = 0usize;
-
-    if !state.staged.is_empty() {
-        if vi == visual {
-            return None;
-        }
-        vi += 1;
-        for _ in &state.staged {
-            if vi == visual {
-                return Some(fi);
-            }
-            vi += 1;
-            fi += 1;
-        }
-    }
-
-    if !state.unstaged.is_empty() {
-        if vi == visual {
-            return None;
-        }
-        vi += 1;
-        for _ in &state.unstaged {
-            if vi == visual {
-                return Some(fi);
-            }
-            vi += 1;
-            fi += 1;
-        }
-    }
-
-    if !state.untracked.is_empty() {
-        if vi == visual {
-            return None;
-        }
-        vi += 1;
-        for _ in &state.untracked {
-            if vi == visual {
-                return Some(fi);
-            }
-            vi += 1;
-            fi += 1;
-        }
-    }
-
-    None
-}
-
-fn visual_len(state: &GitState) -> usize {
-    let mut count = 0;
-    if !state.staged.is_empty() {
-        count += 1 + state.staged.len();
-    }
-    if !state.unstaged.is_empty() {
-        count += 1 + state.unstaged.len();
-    }
-    if !state.untracked.is_empty() {
-        count += 1 + state.untracked.len();
-    }
-    if count == 0 { 1 } else { count }
-}
-
-/// Convert file index to visual row index.
-fn file_to_visual_index(state: &GitState, fi: usize) -> usize {
-    let mut vi = 0usize;
-    let mut cur_fi = 0usize;
-
-    if !state.staged.is_empty() {
-        vi += 1;
-        for _ in &state.staged {
-            if cur_fi == fi {
-                return vi;
-            }
-            vi += 1;
-            cur_fi += 1;
-        }
-    }
-
-    if !state.unstaged.is_empty() {
-        vi += 1;
-        for _ in &state.unstaged {
-            if cur_fi == fi {
-                return vi;
-            }
-            vi += 1;
-            cur_fi += 1;
-        }
-    }
-
-    if !state.untracked.is_empty() {
-        vi += 1;
-        for _ in &state.untracked {
-            if cur_fi == fi {
-                return vi;
-            }
-            vi += 1;
-            cur_fi += 1;
-        }
-    }
-
-    vi
-}
-
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
-fn gap_line(lo: usize, hi: usize, context: &str, bar: diff::Bar, selected: bool) -> Line<'static> {
-    let n = hi - lo;
+/// Whether the cursor is on a row.
+#[derive(Clone, Copy, PartialEq)]
+enum RowState {
+    UnderCursor,
+    Plain,
+}
+
+impl RowState {
+    fn of(row: usize, cursor: Option<usize>) -> Self {
+        if cursor == Some(row) {
+            RowState::UnderCursor
+        } else {
+            RowState::Plain
+        }
+    }
+}
+
+fn gap_line(gap: &diff::Gap, bar: diff::Bar, state: RowState) -> Line<'static> {
+    let n = gap.lines.len();
     let noun = if n == 1 { "line" } else { "lines" };
     let t = theme::current();
     let dim = Style::default().fg(t.dim);
-    let arrow_style = if selected {
-        Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
-    } else {
-        dim
+    let key = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    let arrow_style = match state {
+        RowState::UnderCursor => key,
+        RowState::Plain => dim,
     };
     let arrow = match bar {
         diff::Bar::Down => "↓",
@@ -435,10 +416,16 @@ fn gap_line(lo: usize, hi: usize, context: &str, bar: diff::Bar, selected: bool)
     };
     let mut spans = vec![
         Span::styled(format!("  {arrow} "), arrow_style),
-        Span::styled(format!("{n} hidden {noun} ({lo}–{})", hi - 1), dim),
+        Span::styled(
+            format!(
+                "{n} hidden {noun} ({}–{})",
+                gap.lines.start,
+                gap.lines.end - 1
+            ),
+            dim,
+        ),
     ];
-    if selected {
-        let key = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    if state == RowState::UnderCursor {
         let step = diff::EXPAND_STEP;
         match bar {
             diff::Bar::Down | diff::Bar::Up => {
@@ -454,8 +441,8 @@ fn gap_line(lo: usize, hi: usize, context: &str, bar: diff::Bar, selected: bool)
         }
     }
     // Function context goes last so a long signature never pushes the hints off-screen.
-    if !context.is_empty() {
-        spans.push(Span::styled(format!("    {context}"), dim));
+    if !gap.context.is_empty() {
+        spans.push(Span::styled(format!("    {}", gap.context), dim));
     }
     Line::from(spans).style(Style::default().bg(t.gap_bg))
 }
@@ -464,18 +451,17 @@ fn gap_line(lo: usize, hi: usize, context: &str, bar: diff::Bar, selected: bool)
 /// removed lines keep their color, in its cursor variant), or, for themes
 /// without one, the row's text in reverse video.
 fn cursor_line(line: Line<'static>) -> Line<'static> {
-    let t = theme::current();
-    match t.cursor_bg {
-        Some(bg) => {
+    match theme::current().backgrounds {
+        Some(backgrounds) => {
             let spans: Vec<Span<'static>> = line
                 .spans
                 .into_iter()
                 .map(|mut s| {
-                    s.style.bg = t.cursor_variant(s.style.bg);
+                    s.style.bg = backgrounds.on_cursor_row(s.style.bg);
                     s
                 })
                 .collect();
-            Line::from(spans).style(line.style.bg(bg))
+            Line::from(spans).style(line.style.bg(backgrounds.cursor))
         }
         None => Line::from(
             line.spans
@@ -489,12 +475,13 @@ fn cursor_line(line: Line<'static>) -> Line<'static> {
 
 /// One screen row, the same in the list and the diff: a cursor mark in the
 /// gutter, the cursor treatment, and padding so backgrounds span the row.
-fn screen_row(line: Line<'static>, selected: bool, width: usize) -> Line<'static> {
-    let line = if selected { cursor_line(line) } else { line };
-    let gutter = if selected {
-        Span::styled("▎", Style::default().fg(theme::current().accent))
-    } else {
-        Span::raw(" ")
+fn screen_row(line: Line<'static>, state: RowState, width: usize) -> Line<'static> {
+    let (gutter, line) = match state {
+        RowState::UnderCursor => {
+            let mark = Style::default().fg(theme::current().accent);
+            (Span::styled("▎", mark), cursor_line(line))
+        }
+        RowState::Plain => (Span::raw(" "), line),
     };
     let mut spans = vec![gutter];
     let style = line.style;
@@ -510,16 +497,11 @@ fn screen_row(line: Line<'static>, selected: bool, width: usize) -> Line<'static
 /// Screen rows of one diff row, wrapped to `wrap_width` columns if set.
 fn diff_row_lines(
     row: &diff::DiffRow,
-    selected: bool,
+    state: RowState,
     wrap_width: Option<usize>,
 ) -> Vec<Line<'static>> {
     match row {
-        diff::DiffRow::Gap {
-            lo,
-            hi,
-            context,
-            bar,
-        } => vec![gap_line(*lo, *hi, context, *bar, selected)],
+        diff::DiffRow::Gap { gap, bar } => vec![gap_line(gap, *bar, state)],
         diff::DiffRow::Line { line, indent } => match wrap_width {
             Some(w) => wrap::wrap(line, *indent, w),
             None => vec![line.clone()],
@@ -527,109 +509,115 @@ fn diff_row_lines(
     }
 }
 
-/// Screen row each of `rows` starts at, plus the total row count at the end.
-fn diff_offsets(rows: &[diff::DiffRow], wrap_width: Option<usize>) -> Vec<usize> {
-    let mut offsets = Vec::with_capacity(rows.len() + 1);
-    let mut at = 0;
-    offsets.push(at);
-    for row in rows {
-        at += match (row, wrap_width) {
-            (diff::DiffRow::Line { line, indent }, Some(w)) => wrap::height(line, *indent, w),
-            _ => 1,
-        };
-        offsets.push(at);
-    }
-    offsets
+/// Which screen rows each diff row takes, counted from the top of the diff.
+#[derive(Default)]
+struct RowOffsets {
+    /// The first screen row of each diff row.
+    starts: Vec<usize>,
+    /// Screen rows in the whole diff.
+    total: usize,
 }
 
-/// The diff row shown on screen row `screen_row`, given [`diff_offsets`].
-fn row_at(offsets: &[usize], screen_row: usize) -> usize {
-    let last = offsets.len().saturating_sub(2);
-    offsets
-        .partition_point(|&o| o <= screen_row)
-        .saturating_sub(1)
-        .min(last)
+impl RowOffsets {
+    fn new(rows: &[diff::DiffRow], wrap_width: Option<usize>) -> Self {
+        Self::from_heights(rows.iter().map(|row| match (row, wrap_width) {
+            (diff::DiffRow::Line { line, indent }, Some(w)) => wrap::height(line, *indent, w),
+            _ => 1,
+        }))
+    }
+
+    fn from_heights(heights: impl Iterator<Item = usize>) -> Self {
+        let mut offsets = RowOffsets::default();
+        for height in heights {
+            offsets.starts.push(offsets.total);
+            offsets.total += height;
+        }
+        offsets
+    }
+
+    /// The screen rows of diff row `row`; none if the diff has no such row.
+    fn screen_rows(&self, row: usize) -> Range<usize> {
+        let start = |row: usize| self.starts.get(row).copied().unwrap_or(self.total);
+        start(row)..start(row + 1)
+    }
+
+    /// The diff row shown on `screen_row`, or the last one if that is past the end.
+    fn row_at(&self, screen_row: usize) -> usize {
+        self.starts
+            .partition_point(|&start| start <= screen_row)
+            .saturating_sub(1)
+    }
 }
 
 fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
-    let t = theme::current();
     terminal.draw(|frame| {
-        let size = frame.area();
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(0)])
-            .split(size);
+        let [title_area, content_area] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(frame.area());
 
-        match app.view {
+        let title = match app.view {
+            AppView::List => build_title(&app.branch, &app.git_state, app.watch_error.as_deref()),
+            AppView::Diff(_) => build_diff_title(&app.branch, selected_file(app)),
+        };
+        let title_style = Style::default().bg(theme::current().title_bg);
+        frame.render_widget(Paragraph::new(title).style(title_style), title_area);
+
+        match &mut app.view {
             AppView::List => {
-                let title_para = Paragraph::new(build_title(
-                    &app.branch,
-                    &app.git_state,
-                    app.watch_error.as_deref(),
-                ))
-                .style(Style::default().bg(t.title_bg));
-                frame.render_widget(title_para, chunks[0]);
-
-                let width = chunks[1].width as usize;
-                let selected = app.list_state.selected();
-                let items: Vec<ListItem<'static>> = build_list_lines(&app.git_state)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, l)| ListItem::new(screen_row(l, selected == Some(i), width)))
-                    .collect();
-                frame.render_stateful_widget(List::new(items), chunks[1], &mut app.list_state);
+                draw_list(frame, content_area, &app.git_state, &mut app.list_state);
             }
-
-            AppView::Diff => {
-                let file = app
-                    .list_state
-                    .selected()
-                    .and_then(|vi| visual_to_file_index(&app.git_state, vi))
-                    .and_then(|fi| app.git_state.file_at_index(fi));
-                let title = build_diff_title(&app.branch, file);
-
-                let title_para = Paragraph::new(title).style(Style::default().bg(t.title_bg));
-                frame.render_widget(title_para, chunks[0]);
-
-                let view_h = chunks[1].height as usize;
-                let width = chunks[1].width as usize;
-                app.diff_viewport_height = view_h.max(1);
-                // Leave room for the cursor mark and the scrollbar.
-                let wrap_width = app.wrap.then(|| width.saturating_sub(2));
-                app.diff_offsets = diff_offsets(&app.diff_rows, wrap_width);
-                scroll_to_cursor(app);
-
-                let first = row_at(&app.diff_offsets, app.diff_scroll);
-                let skip = app.diff_scroll - app.diff_offsets[first];
-                let cursor = app.diff_cursor;
-                let diff_text: Vec<Line<'static>> = app.diff_rows[first..]
-                    .iter()
-                    .zip(first..)
-                    .flat_map(|(row, i)| {
-                        let selected = i == cursor;
-                        diff_row_lines(row, selected, wrap_width)
-                            .into_iter()
-                            .map(move |line| screen_row(line, selected, width))
-                    })
-                    .skip(skip)
-                    .take(view_h)
-                    .collect();
-
-                let para = Paragraph::new(diff_text);
-                frame.render_widget(para, chunks[1]);
-
-                // Scrollbar
-                let content_len = app.diff_offsets.last().copied().unwrap_or(0);
-                if content_len > view_h {
-                    let mut sb_state = ScrollbarState::new(content_len.saturating_sub(view_h))
-                        .position(app.diff_scroll);
-                    let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight);
-                    frame.render_stateful_widget(sb, chunks[1], &mut sb_state);
-                }
-            }
+            AppView::Diff(view) => draw_diff(frame, content_area, view, app.long_lines),
         }
     })?;
     Ok(())
+}
+
+fn draw_list(frame: &mut Frame, area: Rect, git_state: &GitState, list_state: &mut ListState) {
+    let selected = list_state.selected();
+    let items: Vec<ListItem<'static>> = build_list_lines(git_state)
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let state = RowState::of(i, selected);
+            ListItem::new(screen_row(line, state, area.width as usize))
+        })
+        .collect();
+    frame.render_stateful_widget(List::new(items), area, list_state);
+}
+
+fn draw_diff(frame: &mut Frame, area: Rect, view: &mut DiffView, long_lines: LongLines) {
+    let width = area.width as usize;
+    let wrap_width = match long_lines {
+        // Leave room for the cursor mark and the scrollbar.
+        LongLines::Wrap => Some(width.saturating_sub(2)),
+        LongLines::Cut => None,
+    };
+    view.viewport_height = area.height as usize;
+    view.offsets = RowOffsets::new(&view.rows, wrap_width);
+    view.scroll_to_cursor();
+
+    let first = view.offsets.row_at(view.scroll);
+    let skip = view.scroll - view.offsets.screen_rows(first).start;
+    let cursor = Some(view.cursor);
+    let lines: Vec<Line<'static>> = view.rows[first..]
+        .iter()
+        .zip(first..)
+        .flat_map(|(row, i)| {
+            let state = RowState::of(i, cursor);
+            diff_row_lines(row, state, wrap_width)
+                .into_iter()
+                .map(move |line| screen_row(line, state, width))
+        })
+        .skip(skip)
+        .take(view.viewport_height)
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+
+    if view.offsets.total > view.viewport_height {
+        let mut state =
+            ScrollbarState::new(view.offsets.total - view.viewport_height).position(view.scroll);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
+        frame.render_stateful_widget(scrollbar, area, &mut state);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -759,20 +747,15 @@ fn main() -> io::Result<()> {
 
     let git_state = fetch_git_state();
     let branch = fetch_branch();
-    let initial_selection = first_file_visual(&git_state);
+    let initial_selection = nearest_file_row(&git_state, 0);
 
     let mut app = App {
         git_state,
         branch,
         list_state: ListState::default().with_selected(initial_selection),
         view: AppView::List,
-        diff_rows: Vec::new(),
-        diff_scroll: 0,
-        diff_cursor: 0,
-        diff_offsets: vec![0],
-        wrap: true,
+        long_lines: LongLines::Wrap,
         expansions: HashMap::new(),
-        diff_viewport_height: 24,
         watch_error: None,
     };
 
@@ -877,36 +860,23 @@ fn main() -> io::Result<()> {
 
 /// The file row closest to `row`, preferring rows above it.
 fn nearest_file_row(state: &GitState, row: usize) -> Option<usize> {
-    let last = visual_len(state).saturating_sub(1);
-    let row = row.min(last);
-    (0..=row)
-        .rev()
-        .chain(row + 1..=last)
-        .find(|&vi| visual_to_file_index(state, vi).is_some())
-}
-
-fn first_file_visual(state: &GitState) -> Option<usize> {
-    if state.staged.is_empty() && state.unstaged.is_empty() && state.untracked.is_empty() {
-        return None;
-    }
-    // First file row is always visual index 1 (after the first section header)
-    Some(1)
+    let rows = state.rows();
+    let is_file = |row: &usize| rows[*row].file().is_some();
+    let row = row.min(rows.len().checked_sub(1)?);
+    (0..=row).rev().chain(row + 1..rows.len()).find(is_file)
 }
 
 fn refresh_state(app: &mut App) {
-    let current = selected_file(app).map(|f| (f.path.clone(), f.staged));
+    let current = selected_file(app).map(ChangedFile::id);
     let previous_row = app.list_state.selected();
 
     app.git_state = fetch_git_state();
     app.branch = fetch_branch();
 
     // Keep the cursor on the same file (same section if possible).
-    let found = current
-        .as_ref()
-        .and_then(|(path, staged)| app.git_state.find_index(path, *staged));
-    if let Some(fi) = found {
-        let vi = file_to_visual_index(&app.git_state, fi);
-        app.list_state.select(Some(vi));
+    let found = current.as_ref().and_then(|id| app.git_state.find_row(id));
+    if found.is_some() {
+        app.list_state.select(found);
     } else {
         // The file is gone: select the nearest remaining file, and leave a
         // diff that no longer exists.
@@ -918,28 +888,17 @@ fn refresh_state(app: &mut App) {
     }
 
     // Refresh diff content if in diff view
-    if matches!(app.view, AppView::Diff)
-        && let Some(vi) = app.list_state.selected()
-        && let Some(fi) = visual_to_file_index(&app.git_state, vi)
-        && let Some(file) = app.git_state.file_at_index(fi)
+    if let Some(file) = selected_file(app).cloned()
+        && let AppView::Diff(view) = &mut app.view
     {
-        let file = file.clone();
-        let on_gap = app
-            .diff_rows
-            .get(app.diff_cursor)
-            .and_then(diff::DiffRow::gap);
-        let bar = app
-            .diff_rows
-            .get(app.diff_cursor)
-            .and_then(diff::DiffRow::bar);
-        app.diff_rows = render_diff(app, &file);
+        let on_gap = view.gap_at_cursor();
+        view.set_rows(render_diff(&app.expansions, &file));
         // Keep the cursor on the gap it was on, if that gap still overlaps.
-        if let Some((lo, hi)) = on_gap
-            && let Some(i) = find_bar(&app.diff_rows, bar, |l, h| l < hi && h > lo)
-        {
-            app.diff_cursor = i;
+        if let Some(old) = on_gap {
+            view.follow_gap(old.bar, |now| {
+                now.start < old.lines.end && now.end > old.lines.start
+            });
         }
-        clamp_diff_position(app);
     }
 }
 
@@ -955,7 +914,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
         return KeyAction::Quit;
     }
 
-    match app.view {
+    match &mut app.view {
         AppView::List => match key.code {
             KeyCode::Char('q') => return KeyAction::Quit,
 
@@ -979,51 +938,32 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
             _ => {}
         },
 
-        AppView::Diff => {
-            let last = app.diff_rows.len().saturating_sub(1);
-            let half = (app.diff_viewport_height / 2).max(1).cast_signed();
-            let full = app.diff_viewport_height.max(1).cast_signed();
+        AppView::Diff(view) => {
+            let last = view.last_row();
+            let half = (view.viewport_height / 2).max(1).cast_signed();
+            let full = view.viewport_height.max(1).cast_signed();
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
             // Page moves shift both cursor and viewport, like a pager.
             match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    app.view = AppView::List;
-                }
+                KeyCode::Esc | KeyCode::Char('q') => app.view = AppView::List,
 
-                KeyCode::Up | KeyCode::Char('k') => {
-                    app.diff_cursor = app.diff_cursor.saturating_sub(1);
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    app.diff_cursor = (app.diff_cursor + 1).min(last);
-                }
+                KeyCode::Up | KeyCode::Char('k') => view.cursor = view.cursor.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => view.cursor = (view.cursor + 1).min(last),
 
-                KeyCode::Char('u') if ctrl => page_diff(app, -half),
-                KeyCode::Char('d') if ctrl => page_diff(app, half),
-                KeyCode::Char('b') if ctrl => page_diff(app, -full),
-                KeyCode::Char('f') if ctrl => page_diff(app, full),
-                KeyCode::PageUp => page_diff(app, -full),
-                KeyCode::PageDown => page_diff(app, full),
+                KeyCode::Char('u') if ctrl => view.page(-half),
+                KeyCode::Char('d') if ctrl => view.page(half),
+                KeyCode::Char('b') if ctrl => view.page(-full),
+                KeyCode::Char('f') if ctrl => view.page(full),
+                KeyCode::PageUp => view.page(-full),
+                KeyCode::PageDown => view.page(full),
 
-                KeyCode::Char('g') => app.diff_cursor = 0,
-                KeyCode::Char('G') => app.diff_cursor = last,
+                KeyCode::Char('g') => view.cursor = 0,
+                KeyCode::Char('G') => view.cursor = last,
 
                 // Jump between collapsed regions
-                KeyCode::Char(']') => {
-                    if let Some(i) = (app.diff_cursor + 1..app.diff_rows.len())
-                        .find(|&i| app.diff_rows[i].gap().is_some())
-                    {
-                        app.diff_cursor = i;
-                    }
-                }
-                KeyCode::Char('[') => {
-                    if let Some(i) = (0..app.diff_cursor)
-                        .rev()
-                        .find(|&i| app.diff_rows[i].gap().is_some())
-                    {
-                        app.diff_cursor = i;
-                    }
-                }
+                KeyCode::Char(']') => view.jump_to_gap(view.cursor + 1..view.rows.len()),
+                KeyCode::Char('[') => view.jump_to_gap((0..view.cursor).rev()),
 
                 // Expand the collapsed region under the cursor
                 KeyCode::Enter | KeyCode::Char(' ') => expand_bar_at_cursor(app),
@@ -1033,14 +973,15 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
 
                 // Collapse everything back to git's default context
                 KeyCode::Char('x') => {
-                    if let Some(file) = selected_file(app).cloned() {
-                        app.expansions.remove(&(file.path.clone(), file.staged));
-                        app.diff_rows = render_diff(app, &file);
-                        clamp_diff_position(app);
+                    if let Some(file) = selected_file(app).cloned()
+                        && let AppView::Diff(view) = &mut app.view
+                    {
+                        app.expansions.remove(&file.id());
+                        view.set_rows(render_diff(&app.expansions, &file));
                     }
                 }
 
-                KeyCode::Char('w') => app.wrap = !app.wrap,
+                KeyCode::Char('w') => app.long_lines = app.long_lines.toggled(),
 
                 KeyCode::Char('e') => {
                     if let Some(file) = selected_file(app) {
@@ -1057,128 +998,150 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
 }
 
 fn selected_file(app: &App) -> Option<&ChangedFile> {
-    let vi = app.list_state.selected()?;
-    let fi = visual_to_file_index(&app.git_state, vi)?;
-    app.git_state.file_at_index(fi)
+    app.git_state.file_at_row(app.list_state.selected()?)
 }
 
+/// Moves the list's cursor `delta` rows, over section headers.
 fn move_cursor(app: &mut App, delta: isize) {
-    let vlen = visual_len(&app.git_state);
-    if vlen == 0 {
+    let rows = app.git_state.rows();
+    let Some(last) = rows.len().checked_sub(1) else {
         return;
-    }
-    let step = |row: usize, by: isize| row.saturating_add_signed(by).min(vlen - 1);
+    };
+    let step = |row: usize, by: isize| row.saturating_add_signed(by).min(last);
     let mut next = step(app.list_state.selected().unwrap_or(0), delta);
 
     // Skip header rows in the direction of movement
     let mut attempts = 0;
-    while visual_to_file_index(&app.git_state, next).is_none() && attempts < vlen {
+    while rows[next].file().is_none() && attempts < rows.len() {
         next = step(next, delta.signum());
         attempts += 1;
     }
 
     // If we still landed on a header (e.g. clamped at boundary), don't move
-    if visual_to_file_index(&app.git_state, next).is_some() {
+    if rows[next].file().is_some() {
         app.list_state.select(Some(next));
     }
 }
 
-fn first_gap_or_change(rows: &[diff::DiffRow]) -> usize {
-    rows.iter().position(|r| r.gap().is_some()).unwrap_or(0)
+/// The gap bar under the cursor, as it was before the rows are rendered again.
+struct GapAtCursor {
+    lines: Range<usize>,
+    bar: diff::Bar,
 }
 
-/// Keeps the cursor on a row; `draw` brings the viewport back in range.
-fn clamp_diff_position(app: &mut App) {
-    let last = app.diff_rows.len().saturating_sub(1);
-    app.diff_cursor = app.diff_cursor.min(last);
-}
-
-/// Adjusts the viewport so the cursor's row is visible, or, if it is taller
-/// than the viewport, its start.
-fn scroll_to_cursor(app: &mut App) {
-    let h = app.diff_viewport_height.max(1);
-    let offsets = &app.diff_offsets;
-    let total = offsets.last().copied().unwrap_or(0);
-    let top = offsets.get(app.diff_cursor).copied().unwrap_or(0);
-    let bottom = offsets.get(app.diff_cursor + 1).copied().unwrap_or(top + 1);
-    if top < app.diff_scroll {
-        app.diff_scroll = top;
-    } else if bottom > app.diff_scroll + h {
-        app.diff_scroll = (bottom - h).min(top);
+impl DiffView {
+    fn new(rows: Vec<diff::DiffRow>) -> Self {
+        let first_gap = rows.iter().position(|r| r.hidden_lines().is_some());
+        DiffView {
+            rows,
+            cursor: first_gap.unwrap_or(0),
+            scroll: 0,
+            offsets: RowOffsets::default(),
+            viewport_height: 0,
+        }
     }
-    app.diff_scroll = app.diff_scroll.min(total.saturating_sub(h));
+
+    fn last_row(&self) -> usize {
+        self.rows.len().saturating_sub(1)
+    }
+
+    /// Replaces the rows and keeps the cursor on one; `draw` brings the viewport
+    /// back in range.
+    fn set_rows(&mut self, rows: Vec<diff::DiffRow>) {
+        self.rows = rows;
+        self.cursor = self.cursor.min(self.last_row());
+    }
+
+    /// Adjusts the viewport so the cursor's row is visible, or, if it is taller
+    /// than the viewport, its start.
+    fn scroll_to_cursor(&mut self) {
+        let height = self.viewport_height.max(1);
+        let row = self.offsets.screen_rows(self.cursor);
+        if row.start < self.scroll {
+            self.scroll = row.start;
+        } else if row.end > self.scroll + height {
+            self.scroll = (row.end - height).min(row.start);
+        }
+        self.scroll = self.scroll.min(self.offsets.total.saturating_sub(height));
+    }
+
+    /// Moves cursor and viewport together by `delta` screen rows, like a pager.
+    fn page(&mut self, delta: isize) {
+        let top = self.offsets.screen_rows(self.cursor).start;
+        let target = self.offsets.row_at(top.saturating_add_signed(delta));
+        self.cursor = if delta > 0 {
+            // Step off a wrapped row taller than `delta`, or the viewport would
+            // snap back to it.
+            target.max(self.cursor + 1).min(self.last_row())
+        } else {
+            target
+        };
+        self.scroll = self.scroll.saturating_add_signed(delta);
+    }
+
+    fn gap_at_cursor(&self) -> Option<GapAtCursor> {
+        match self.rows.get(self.cursor)? {
+            diff::DiffRow::Gap { gap, bar } => Some(GapAtCursor {
+                lines: gap.lines.clone(),
+                bar: *bar,
+            }),
+            diff::DiffRow::Line { .. } => None,
+        }
+    }
+
+    /// Moves the cursor to the first of `rows` that is a gap bar, if any.
+    fn jump_to_gap(&mut self, mut rows: impl Iterator<Item = usize>) {
+        if let Some(i) = rows.find(|&i| self.rows[i].hidden_lines().is_some()) {
+            self.cursor = i;
+        }
+    }
+
+    /// Moves the cursor to a gap bar whose hidden lines match `pred`, preferring
+    /// one of the same kind as `bar`; stays put if there is none.
+    fn follow_gap(&mut self, bar: diff::Bar, pred: impl Fn(&Range<usize>) -> bool) {
+        let matches = |r: &diff::DiffRow| r.hidden_lines().is_some_and(&pred);
+        let same_bar =
+            |r: &diff::DiffRow| matches!(r, diff::DiffRow::Gap { bar: b, .. } if *b == bar);
+        let found = self
+            .rows
+            .iter()
+            .position(|r| matches(r) && same_bar(r))
+            .or_else(|| self.rows.iter().position(matches));
+        if let Some(i) = found {
+            self.cursor = i;
+        }
+    }
 }
 
 fn expand_at_cursor(app: &mut App, dir: diff::ExpandDir) {
-    let Some((lo, hi)) = app
-        .diff_rows
-        .get(app.diff_cursor)
-        .and_then(diff::DiffRow::gap)
-    else {
-        return;
-    };
-    let bar = app.diff_rows[app.diff_cursor].bar();
     let Some(file) = selected_file(app).cloned() else {
         return;
     };
-    let revealed = app
-        .expansions
-        .entry((file.path.clone(), file.staged))
-        .or_default();
-    diff::expand(revealed, lo, hi, dir);
-    app.diff_rows = render_diff(app, &file);
-
+    let AppView::Diff(view) = &mut app.view else {
+        return;
+    };
+    let Some(GapAtCursor { lines, bar }) = view.gap_at_cursor() else {
+        return;
+    };
+    let revealed = app.expansions.entry(file.id()).or_default();
+    diff::expand(revealed, lines.clone(), dir);
+    view.set_rows(render_diff(&app.expansions, &file));
     // Follow what's left of the same gap; otherwise stay put (now on revealed lines).
-    if let Some(i) = find_bar(&app.diff_rows, bar, |l, h| l >= lo && h <= hi) {
-        app.diff_cursor = i;
-    }
-    clamp_diff_position(app);
-}
-
-/// Finds a gap bar matching `pred`, preferring one of the same kind as `bar`.
-fn find_bar(
-    rows: &[diff::DiffRow],
-    bar: Option<diff::Bar>,
-    pred: impl Fn(usize, usize) -> bool,
-) -> Option<usize> {
-    let matches = |r: &diff::DiffRow| r.gap().is_some_and(|(l, h)| pred(l, h));
-    rows.iter()
-        .position(|r| matches(r) && r.bar() == bar)
-        .or_else(|| rows.iter().position(matches))
+    view.follow_gap(bar, |now| now.start >= lines.start && now.end <= lines.end);
 }
 
 fn open_diff(app: &mut App) {
-    if let Some(file) = selected_file(app).cloned() {
-        app.diff_rows = render_diff(app, &file);
-        app.diff_scroll = 0;
-        app.diff_cursor = first_gap_or_change(&app.diff_rows);
-        app.view = AppView::Diff;
+    if let Some(file) = selected_file(app) {
+        app.view = AppView::Diff(DiffView::new(render_diff(&app.expansions, file)));
     }
-}
-
-/// Moves cursor and viewport together by `delta` screen rows, like a pager.
-fn page_diff(app: &mut App, delta: isize) {
-    let last = app.diff_rows.len().saturating_sub(1);
-    let top = app.diff_offsets.get(app.diff_cursor).copied().unwrap_or(0);
-    let target = row_at(&app.diff_offsets, top.saturating_add_signed(delta));
-    app.diff_cursor = if delta > 0 {
-        // Step off a wrapped row taller than `delta`, or the viewport would
-        // snap back to it.
-        target.max(app.diff_cursor + 1).min(last)
-    } else {
-        target
-    };
-    app.diff_scroll = app.diff_scroll.saturating_add_signed(delta);
 }
 
 /// Expands the bar under the cursor in its own direction (↓, ↑ or all).
 fn expand_bar_at_cursor(app: &mut App) {
-    if let Some(bar) = app
-        .diff_rows
-        .get(app.diff_cursor)
-        .and_then(diff::DiffRow::bar)
+    if let AppView::Diff(view) = &app.view
+        && let Some(gap) = view.gap_at_cursor()
     {
-        expand_at_cursor(app, bar.default_dir());
+        expand_at_cursor(app, gap.bar.default_dir());
     }
 }
 
@@ -1188,7 +1151,7 @@ const WHEEL_STEP: isize = 3;
 fn handle_mouse(app: &mut App, mouse: MouseEvent) -> KeyAction {
     // Row 0 is the title bar; content starts at row 1.
     let content_row = (mouse.row as usize).checked_sub(1);
-    match app.view {
+    match &mut app.view {
         AppView::List => match mouse.kind {
             MouseEventKind::ScrollDown => move_cursor(app, 1),
             MouseEventKind::ScrollUp => move_cursor(app, -1),
@@ -1197,7 +1160,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> KeyAction {
                     return KeyAction::None;
                 };
                 let visual = app.list_state.offset() + row;
-                if visual_to_file_index(&app.git_state, visual).is_some() {
+                if app.git_state.file_at_row(visual).is_some() {
                     // Click selects; clicking the selected file opens it.
                     if app.list_state.selected() == Some(visual) {
                         open_diff(app);
@@ -1208,16 +1171,16 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> KeyAction {
             }
             _ => {}
         },
-        AppView::Diff => match mouse.kind {
-            MouseEventKind::ScrollDown => page_diff(app, WHEEL_STEP),
-            MouseEventKind::ScrollUp => page_diff(app, -WHEEL_STEP),
+        AppView::Diff(view) => match mouse.kind {
+            MouseEventKind::ScrollDown => view.page(WHEEL_STEP),
+            MouseEventKind::ScrollUp => view.page(-WHEEL_STEP),
             MouseEventKind::Down(MouseButton::Left) => {
                 let Some(row) = content_row else {
                     return KeyAction::None;
                 };
-                let screen_row = app.diff_scroll + row;
-                if screen_row < app.diff_offsets.last().copied().unwrap_or(0) {
-                    app.diff_cursor = row_at(&app.diff_offsets, screen_row);
+                let screen_row = view.scroll + row;
+                if screen_row < view.offsets.total {
+                    view.cursor = view.offsets.row_at(screen_row);
                     expand_bar_at_cursor(app);
                 }
             }
@@ -1231,47 +1194,58 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> KeyAction {
 mod tests {
     use super::*;
 
-    fn file(path: &str, staged: bool) -> ChangedFile {
+    fn file(path: &str, change: fn(Edit) -> Change) -> ChangedFile {
         ChangedFile {
             path: path.to_string(),
-            status: FileStatus::Modified,
-            staged,
-            added: 0,
-            removed: 0,
+            change: change(Edit {
+                kind: EditKind::Modified,
+                lines: LineCounts::default(),
+            }),
+        }
+    }
+
+    fn id(path: &str, section: Section) -> FileId {
+        FileId {
+            path: path.to_string(),
+            section,
         }
     }
 
     #[test]
-    fn find_index_prefers_same_section() {
+    fn find_row_prefers_same_section() {
         // a.rs is partially staged: it appears in both sections.
+        // Rows: 0 Staged, 1 a.rs, 2 Unstaged, 3 b.rs, 4 a.rs
         let state = GitState {
-            staged: vec![file("a.rs", true)],
-            unstaged: vec![file("b.rs", false), file("a.rs", false)],
-            untracked: vec![],
+            files: vec![
+                file("a.rs", Change::Staged),
+                file("b.rs", Change::Unstaged),
+                file("a.rs", Change::Unstaged),
+            ],
         };
-        assert_eq!(state.find_index("a.rs", false), Some(2));
-        assert_eq!(state.find_index("a.rs", true), Some(0));
+        assert_eq!(state.find_row(&id("a.rs", Section::Unstaged)), Some(4));
+        assert_eq!(state.find_row(&id("a.rs", Section::Staged)), Some(1));
         // Fully staged since: falls back to the other section.
-        assert_eq!(state.find_index("b.rs", true), Some(1));
-        assert_eq!(state.find_index("gone.rs", false), None);
+        assert_eq!(state.find_row(&id("b.rs", Section::Staged)), Some(3));
+        assert_eq!(state.find_row(&id("gone.rs", Section::Unstaged)), None);
     }
 
     #[test]
-    fn row_at_maps_screen_rows_to_wrapped_rows() {
-        // Rows of height 1, 3 and 2.
-        let offsets = [0, 1, 4, 6];
-        let rows: Vec<usize> = (0..8).map(|r| row_at(&offsets, r)).collect();
+    fn row_offsets_map_screen_rows_to_wrapped_rows() {
+        let offsets = RowOffsets::from_heights([1, 3, 2].into_iter());
+        let rows: Vec<usize> = (0..8).map(|r| offsets.row_at(r)).collect();
         assert_eq!(rows, vec![0, 1, 1, 1, 2, 2, 2, 2]);
-        assert_eq!(row_at(&[0], 3), 0);
+        assert_eq!(offsets.screen_rows(1), 1..4);
+        assert_eq!(offsets.screen_rows(2), 4..6);
+        let empty = RowOffsets::default();
+        assert_eq!(empty.row_at(3), 0);
+        assert_eq!(empty.screen_rows(0), 0..0);
     }
 
     #[test]
     fn nearest_file_row_skips_headers() {
         // Rows: 0 Staged, 1 s.rs, 2 Unstaged, 3 u.rs
         let state = GitState {
-            staged: vec![file("s.rs", true)],
-            unstaged: vec![file("u.rs", false)],
-            untracked: vec![],
+            files: vec![file("s.rs", Change::Staged), file("u.rs", Change::Unstaged)],
         };
         assert_eq!(nearest_file_row(&state, 4), Some(3));
         assert_eq!(nearest_file_row(&state, 2), Some(1));

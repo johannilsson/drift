@@ -18,10 +18,6 @@ pub struct Theme {
     pub title_bg: Color,
     /// Background of collapsed-context (expand) bars.
     pub gap_bg: Color,
-    /// Background of the row under the cursor, in the list and the diff.
-    /// `None` shows that row in reverse video instead, which reads on any
-    /// terminal palette.
-    pub cursor_bg: Option<Color>,
     /// Cursor gutter mark and key hints.
     pub accent: Color,
     /// Branch name in the title bar.
@@ -36,19 +32,30 @@ pub struct Theme {
     pub error: Color,
     /// Hunk headers in the fallback (non-highlighted) view.
     pub hunk_header: Color,
-    /// Backgrounds of added / removed lines.
-    pub add_bg: Option<Color>,
-    pub del_bg: Option<Color>,
-    /// The same backgrounds on the cursor row, so the cursor shows on changed
-    /// lines without losing their color.
-    pub add_cursor_bg: Option<Color>,
-    pub del_cursor_bg: Option<Color>,
-    /// Backgrounds of the changed words inside a changed line; `None` makes
-    /// them bold instead.
-    pub add_emph_bg: Option<Color>,
-    pub del_emph_bg: Option<Color>,
+    /// `None` for a theme that sets no backgrounds: the cursor row is then shown
+    /// in reverse video, which reads on any terminal palette, and changed words
+    /// are bold.
+    pub backgrounds: Option<Backgrounds>,
     /// syntect theme for syntax highlighting; `None` leaves code uncolored.
     pub syntax: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Backgrounds {
+    /// The row under the cursor, in the list and the diff.
+    pub cursor: Color,
+    pub added: ChangeBackgrounds,
+    pub removed: ChangeBackgrounds,
+}
+
+/// The backgrounds of an added or a removed line.
+#[derive(Debug, Clone, Copy)]
+pub struct ChangeBackgrounds {
+    pub line: Color,
+    /// The same on the cursor row, so the cursor shows on changed lines without
+    /// losing their color.
+    pub cursor: Color,
+    pub changed_words: Color,
 }
 
 /// Built on the base16-ocean palette that colors the code, so the list, the
@@ -58,7 +65,6 @@ pub const DARK: Theme = Theme {
     text: Color::Rgb(192, 197, 206),
     title_bg: Color::Rgb(43, 48, 59),
     gap_bg: Color::Rgb(32, 36, 45),
-    cursor_bg: Some(Color::Rgb(58, 66, 82)),
     accent: Color::Rgb(143, 161, 179),
     branch: Color::Rgb(150, 181, 180),
     dim: Color::Rgb(101, 115, 126),
@@ -69,12 +75,19 @@ pub const DARK: Theme = Theme {
     untracked: Color::Rgb(180, 142, 173),
     error: Color::Rgb(191, 97, 106),
     hunk_header: Color::Rgb(150, 181, 180),
-    add_bg: Some(Color::Rgb(36, 54, 38)),
-    del_bg: Some(Color::Rgb(62, 36, 40)),
-    add_cursor_bg: Some(Color::Rgb(54, 82, 58)),
-    del_cursor_bg: Some(Color::Rgb(92, 52, 58)),
-    add_emph_bg: Some(Color::Rgb(62, 94, 60)),
-    del_emph_bg: Some(Color::Rgb(110, 56, 62)),
+    backgrounds: Some(Backgrounds {
+        cursor: Color::Rgb(58, 66, 82),
+        added: ChangeBackgrounds {
+            line: Color::Rgb(36, 54, 38),
+            cursor: Color::Rgb(54, 82, 58),
+            changed_words: Color::Rgb(62, 94, 60),
+        },
+        removed: ChangeBackgrounds {
+            line: Color::Rgb(62, 36, 40),
+            cursor: Color::Rgb(92, 52, 58),
+            changed_words: Color::Rgb(110, 56, 62),
+        },
+    }),
     syntax: Some("base16-ocean.dark"),
 };
 
@@ -84,7 +97,6 @@ pub const LIGHT: Theme = Theme {
     text: Color::Rgb(50, 50, 50),
     title_bg: Color::Rgb(232, 234, 240),
     gap_bg: Color::Rgb(243, 245, 250),
-    cursor_bg: Some(Color::Rgb(218, 226, 244)),
     accent: Color::Rgb(24, 54, 145),
     branch: Color::Rgb(0, 134, 179),
     dim: Color::Rgb(140, 143, 140),
@@ -95,12 +107,19 @@ pub const LIGHT: Theme = Theme {
     untracked: Color::Rgb(121, 93, 163),
     error: Color::Rgb(189, 44, 0),
     hunk_header: Color::Rgb(0, 134, 179),
-    add_bg: Some(Color::Rgb(226, 248, 230)),
-    del_bg: Some(Color::Rgb(253, 234, 232)),
-    add_cursor_bg: Some(Color::Rgb(196, 236, 204)),
-    del_cursor_bg: Some(Color::Rgb(248, 208, 204)),
-    add_emph_bg: Some(Color::Rgb(172, 238, 187)),
-    del_emph_bg: Some(Color::Rgb(255, 193, 186)),
+    backgrounds: Some(Backgrounds {
+        cursor: Color::Rgb(218, 226, 244),
+        added: ChangeBackgrounds {
+            line: Color::Rgb(226, 248, 230),
+            cursor: Color::Rgb(196, 236, 204),
+            changed_words: Color::Rgb(172, 238, 187),
+        },
+        removed: ChangeBackgrounds {
+            line: Color::Rgb(253, 234, 232),
+            cursor: Color::Rgb(248, 208, 204),
+            changed_words: Color::Rgb(255, 193, 186),
+        },
+    }),
     syntax: Some("InspiredGitHub"),
 };
 
@@ -111,8 +130,6 @@ pub const ANSI: Theme = Theme {
     text: Color::Reset,
     title_bg: Color::Reset,
     gap_bg: Color::Reset,
-    // Any ANSI background would hide some text color on some palette.
-    cursor_bg: None,
     accent: Color::Blue,
     branch: Color::Cyan,
     dim: Color::DarkGray,
@@ -123,12 +140,8 @@ pub const ANSI: Theme = Theme {
     untracked: Color::Magenta,
     error: Color::Red,
     hunk_header: Color::Cyan,
-    add_bg: None,
-    del_bg: None,
-    add_cursor_bg: None,
-    del_cursor_bg: None,
-    add_emph_bg: None,
-    del_emph_bg: None,
+    // Any ANSI background would hide some text color on some palette.
+    backgrounds: None,
     syntax: None,
 };
 
@@ -181,13 +194,13 @@ fn system_is_light() -> bool {
         .is_ok_and(|o| !String::from_utf8_lossy(&o.stdout).contains("Dark"))
 }
 
-impl Theme {
+impl Backgrounds {
     /// The background a span takes on the cursor row: added and removed lines
     /// switch to their cursor variants, anything else is left as it is.
-    pub fn cursor_variant(&self, bg: Option<Color>) -> Option<Color> {
+    pub fn on_cursor_row(&self, bg: Option<Color>) -> Option<Color> {
         match bg {
-            Some(_) if bg == self.add_bg => self.add_cursor_bg,
-            Some(_) if bg == self.del_bg => self.del_cursor_bg,
+            Some(bg) if bg == self.added.line => Some(self.added.cursor),
+            Some(bg) if bg == self.removed.line => Some(self.removed.cursor),
             other => other,
         }
     }
@@ -218,7 +231,7 @@ mod tests {
     #[test]
     fn text_stays_visible_on_cursor_row() {
         for t in THEMES {
-            let Some(cursor_bg) = t.cursor_bg else {
+            let Some(cursor_bg) = t.backgrounds.map(|b| b.cursor) else {
                 continue;
             };
             for (what, fg) in [
@@ -227,7 +240,11 @@ mod tests {
                 ("added", t.added),
                 ("removed", t.removed),
             ] {
-                assert_ne!(fg, cursor_bg, "{}: {what} matches cursor_bg", t.name);
+                assert_ne!(
+                    fg, cursor_bg,
+                    "{}: {what} matches the cursor background",
+                    t.name
+                );
             }
         }
     }
@@ -235,11 +252,9 @@ mod tests {
     #[test]
     fn cursor_variants_differ() {
         for t in THEMES {
-            assert_eq!(t.add_bg.is_some(), t.add_cursor_bg.is_some(), "{}", t.name);
-            assert_eq!(t.del_bg.is_some(), t.del_cursor_bg.is_some(), "{}", t.name);
-            if t.add_bg.is_some() {
-                assert_ne!(t.add_bg, t.add_cursor_bg, "{}", t.name);
-                assert_ne!(t.del_bg, t.del_cursor_bg, "{}", t.name);
+            if let Some(b) = t.backgrounds {
+                assert_ne!(b.added.line, b.added.cursor, "{}", t.name);
+                assert_ne!(b.removed.line, b.removed.cursor, "{}", t.name);
             }
         }
     }
