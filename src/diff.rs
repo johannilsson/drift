@@ -167,8 +167,7 @@ fn new_side_content(path: &str, staged: bool) -> Vec<String> {
             .ok()
             .map(|b| String::from_utf8_lossy(&b).into_owned())
     };
-    text.map(|t| t.lines().map(str::to_string).collect())
-        .unwrap_or_default()
+    text.map_or_default(|t| t.lines().map(str::to_string).collect())
 }
 
 enum Item<'a> {
@@ -626,8 +625,7 @@ fn git_diff(path: &str, staged: bool, untracked: bool) -> String {
     }
     // `--no-index` exits with 1 when the files differ, so use stdout regardless.
     cmd.output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+        .map_or_default(|o| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
 /// Renders a file's diff with the given new-side lines revealed.
@@ -666,6 +664,7 @@ pub fn render(
     rows
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpandDir {
     /// Reveal lines at the top of the gap (continuing the hunk above downwards).
     Down,
@@ -701,7 +700,7 @@ mod tests {
             .iter()
             .filter_map(|b| match b {
                 Block::Segment(s) => Some(s),
-                _ => None,
+                Block::Gap { .. } => None,
             })
             .collect()
     }
@@ -716,7 +715,7 @@ mod tests {
             .iter()
             .filter_map(|b| match b {
                 Block::Gap { lo, hi, .. } => Some((*lo, *hi)),
-                _ => None,
+                Block::Segment(_) => None,
             })
             .collect()
     }
@@ -819,7 +818,7 @@ mod tests {
         let bars = |lo, hi, n| -> Vec<Bar> {
             gap_rows(lo, hi, String::new(), n)
                 .iter()
-                .filter_map(|r| r.bar())
+                .filter_map(DiffRow::bar)
                 .collect()
         };
         // Between hunks: two bars when large, one when small.
@@ -878,7 +877,7 @@ mod tests {
             "+extra",
         ]
         .iter()
-        .map(|s| s.to_string())
+        .map(ToString::to_string)
         .collect();
         let changes = word_changes(&lines);
         assert_eq!(changes[1], vec![4..7]);

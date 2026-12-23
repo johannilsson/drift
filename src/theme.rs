@@ -78,7 +78,7 @@ pub const DARK: Theme = Theme {
     syntax: Some("base16-ocean.dark"),
 };
 
-/// Built on the InspiredGitHub palette that colors the code.
+/// Built on the `InspiredGitHub` palette that colors the code.
 pub const LIGHT: Theme = Theme {
     name: "light",
     text: Color::Rgb(50, 50, 50),
@@ -178,8 +178,7 @@ fn system_is_light() -> bool {
         .args(["read", "-g", "AppleInterfaceStyle"])
         .stderr(std::process::Stdio::null())
         .output()
-        .map(|o| !String::from_utf8_lossy(&o.stdout).contains("Dark"))
-        .unwrap_or(false)
+        .is_ok_and(|o| !String::from_utf8_lossy(&o.stdout).contains("Dark"))
 }
 
 impl Theme {

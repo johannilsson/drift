@@ -16,3 +16,17 @@ terminal-colorsaurus = "1"
 similar = "3.3.0"
 unicode-width = "0.2"
 two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
+
+# CI runs clippy with `-D warnings`, so each of these stays fixed once it is.
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+# The whole pedantic group, so a lint is on unless it is allowed here, with why.
+pedantic = { level = "warn", priority = -1 }
+# Arms that do the same for different reasons read better kept apart.
+match_same_arms = "allow"
+# `main` is one long function on purpose: its event loop shares many values.
+too_many_lines = "allow"

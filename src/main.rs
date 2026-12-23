@@ -1,3 +1,5 @@
+//! drift: a terminal view of a git repository's changes that keeps up as they happen.
+
 mod diff;
 
 use std::collections::{BTreeSet, HashMap};
@@ -66,8 +68,7 @@ fn fetch_branch() -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             run_git(&["rev-parse", "--short", "HEAD"])
-                .map(|s| format!("({})", s.trim()))
-                .unwrap_or_else(|| "(detached)".to_string())
+                .map_or_else(|| "(detached)".to_string(), |s| format!("({})", s.trim()))
         })
 }
 
@@ -243,7 +244,7 @@ fn build_list_lines(state: &GitState) -> Vec<Line<'static>> {
 
     let make_header = |label: &str, color: Color| {
         Line::from(Span::styled(
-            format!("── {} ", label),
+            format!("── {label} "),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ))
     };
@@ -740,12 +741,11 @@ fn parse_args() -> theme::Theme {
 fn main() -> io::Result<()> {
     theme::init(parse_args());
 
-    let repo_root = run_git(&["rev-parse", "--show-toplevel"])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| {
-            eprintln!("drift: not a git repository");
-            std::process::exit(1);
-        });
+    let Some(repo_root) = run_git(&["rev-parse", "--show-toplevel"]).map(|s| s.trim().to_string())
+    else {
+        eprintln!("drift: not a git repository");
+        std::process::exit(1);
+    };
 
     let git_dir = run_git(&["rev-parse", "--absolute-git-dir"]).map(|s| s.trim().to_string());
 
@@ -904,19 +904,16 @@ fn refresh_state(app: &mut App) {
     let found = current
         .as_ref()
         .and_then(|(path, staged)| app.git_state.find_index(path, *staged));
-    match found {
-        Some(fi) => {
-            let vi = file_to_visual_index(&app.git_state, fi);
-            app.list_state.select(Some(vi));
-        }
-        None => {
-            // The file is gone: select the nearest remaining file, and leave a
-            // diff that no longer exists.
-            app.list_state
-                .select(nearest_file_row(&app.git_state, previous_row.unwrap_or(0)));
-            if current.is_some() {
-                app.view = AppView::List;
-            }
+    if let Some(fi) = found {
+        let vi = file_to_visual_index(&app.git_state, fi);
+        app.list_state.select(Some(vi));
+    } else {
+        // The file is gone: select the nearest remaining file, and leave a
+        // diff that no longer exists.
+        app.list_state
+            .select(nearest_file_row(&app.git_state, previous_row.unwrap_or(0)));
+        if current.is_some() {
+            app.view = AppView::List;
         }
     }
 
@@ -927,8 +924,14 @@ fn refresh_state(app: &mut App) {
         && let Some(file) = app.git_state.file_at_index(fi)
     {
         let file = file.clone();
-        let on_gap = app.diff_rows.get(app.diff_cursor).and_then(|r| r.gap());
-        let bar = app.diff_rows.get(app.diff_cursor).and_then(|r| r.bar());
+        let on_gap = app
+            .diff_rows
+            .get(app.diff_cursor)
+            .and_then(diff::DiffRow::gap);
+        let bar = app
+            .diff_rows
+            .get(app.diff_cursor)
+            .and_then(diff::DiffRow::bar);
         app.diff_rows = render_diff(app, &file);
         // Keep the cursor on the gap it was on, if that gap still overlaps.
         if let Some((lo, hi)) = on_gap
@@ -978,8 +981,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
 
         AppView::Diff => {
             let last = app.diff_rows.len().saturating_sub(1);
-            let half = (app.diff_viewport_height / 2).max(1);
-            let full = app.diff_viewport_height.max(1);
+            let half = (app.diff_viewport_height / 2).max(1).cast_signed();
+            let full = app.diff_viewport_height.max(1).cast_signed();
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
             // Page moves shift both cursor and viewport, like a pager.
@@ -995,12 +998,12 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
                     app.diff_cursor = (app.diff_cursor + 1).min(last);
                 }
 
-                KeyCode::Char('u') if ctrl => page_diff(app, -(half as isize)),
-                KeyCode::Char('d') if ctrl => page_diff(app, half as isize),
-                KeyCode::Char('b') if ctrl => page_diff(app, -(full as isize)),
-                KeyCode::Char('f') if ctrl => page_diff(app, full as isize),
-                KeyCode::PageUp => page_diff(app, -(full as isize)),
-                KeyCode::PageDown => page_diff(app, full as isize),
+                KeyCode::Char('u') if ctrl => page_diff(app, -half),
+                KeyCode::Char('d') if ctrl => page_diff(app, half),
+                KeyCode::Char('b') if ctrl => page_diff(app, -full),
+                KeyCode::Char('f') if ctrl => page_diff(app, full),
+                KeyCode::PageUp => page_diff(app, -full),
+                KeyCode::PageDown => page_diff(app, full),
 
                 KeyCode::Char('g') => app.diff_cursor = 0,
                 KeyCode::Char('G') => app.diff_cursor = last,
@@ -1059,24 +1062,24 @@ fn selected_file(app: &App) -> Option<&ChangedFile> {
     app.git_state.file_at_index(fi)
 }
 
-fn move_cursor(app: &mut App, delta: i32) {
+fn move_cursor(app: &mut App, delta: isize) {
     let vlen = visual_len(&app.git_state);
     if vlen == 0 {
         return;
     }
-    let current = app.list_state.selected().unwrap_or(0) as i32;
-    let mut next = (current + delta).clamp(0, (vlen as i32) - 1);
+    let step = |row: usize, by: isize| row.saturating_add_signed(by).min(vlen - 1);
+    let mut next = step(app.list_state.selected().unwrap_or(0), delta);
 
     // Skip header rows in the direction of movement
     let mut attempts = 0;
-    while visual_to_file_index(&app.git_state, next as usize).is_none() && attempts < vlen {
-        next = (next + delta.signum()).clamp(0, (vlen as i32) - 1);
+    while visual_to_file_index(&app.git_state, next).is_none() && attempts < vlen {
+        next = step(next, delta.signum());
         attempts += 1;
     }
 
     // If we still landed on a header (e.g. clamped at boundary), don't move
-    if visual_to_file_index(&app.git_state, next as usize).is_some() {
-        app.list_state.select(Some(next as usize));
+    if visual_to_file_index(&app.git_state, next).is_some() {
+        app.list_state.select(Some(next));
     }
 }
 
@@ -1107,7 +1110,11 @@ fn scroll_to_cursor(app: &mut App) {
 }
 
 fn expand_at_cursor(app: &mut App, dir: diff::ExpandDir) {
-    let Some((lo, hi)) = app.diff_rows.get(app.diff_cursor).and_then(|r| r.gap()) else {
+    let Some((lo, hi)) = app
+        .diff_rows
+        .get(app.diff_cursor)
+        .and_then(diff::DiffRow::gap)
+    else {
         return;
     };
     let bar = app.diff_rows[app.diff_cursor].bar();
@@ -1166,7 +1173,11 @@ fn page_diff(app: &mut App, delta: isize) {
 
 /// Expands the bar under the cursor in its own direction (↓, ↑ or all).
 fn expand_bar_at_cursor(app: &mut App) {
-    if let Some(bar) = app.diff_rows.get(app.diff_cursor).and_then(|r| r.bar()) {
+    if let Some(bar) = app
+        .diff_rows
+        .get(app.diff_cursor)
+        .and_then(diff::DiffRow::bar)
+    {
         expand_at_cursor(app, bar.default_dir());
     }
 }
