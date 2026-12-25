@@ -21,7 +21,7 @@ drift
 
 Comment on lines of a diff before you push it, then hand the comments to an AI coding tool, or work through them yourself.
 
-Press `c` on a line of code in the diff view to write a comment on it. `Enter` saves it, `Alt+Enter` or `Ctrl+j` starts a new line, and `Esc` cancels. The comment then shows under its line. Press `c` again to edit it, or `d` to delete it.
+Press `c` on a line of code in the diff view to write a comment on it. `Enter` saves it, `Alt+Enter` or `Ctrl+j` starts a new line, and `Esc` or `Ctrl+c` cancels. The comment then shows under its line. Press `c` again to edit it, or `d` to delete it.
 
 To hand the comments over, press `y` to copy them all as markdown, or let the tool read them itself:
 
@@ -30,7 +30,9 @@ drift comments          # print all comments, each with its file, line and code
 drift comments --clear  # delete all comments
 ```
 
-A comment follows its line when the code around it moves, and when the file is staged. If the line itself was edited, the comment is marked `line changed since`. Comments on files that no longer have changes, for example because they were committed, are not shown in the diff view but still count in the title bar, and `y` and `drift comments` include them until you clear them.
+A comment follows its line when the code around it moves, and its file when that is staged, unstaged or renamed with `git mv`. drift finds the line by the code around it. If the line was edited or removed, or can't be told from others like it, the comment stays near its old place and is marked `line changed since`, so check those before you act on them.
+
+A comment on a staged change stays with the staged change, also when the file is edited again. Comments on files that no longer have changes, for example because they were committed, are not shown in a diff. The title bar of the list view still counts them, and `y` and `drift comments` include them, until you clear them. If a file's changes go away while you are writing a comment on it, the comment stays open until you save or cancel it.
 
 Comments are kept in `drift/comments.json` in the repository's git directory, so they are still there the next time you start drift and never end up in a commit. Copying uses `pbcopy` on macOS and the terminal's clipboard support (OSC 52) elsewhere; if your terminal doesn't have that, use `drift comments`.
 

@@ -12,6 +12,7 @@
 //! Comments attach to a line by its [`Anchor`]. Each render looks the line up
 //! again, so a comment follows its line when the file changes.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::process::Command;
@@ -25,6 +26,7 @@ use syntect::highlighting::{FontStyle, Theme, ThemeSet};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 
 use crate::comment::{Comment, Draft, Remark};
+use crate::excerpt::{Excerpt, Fit};
 use crate::theme::{self, ChangeBackgrounds};
 use crate::{ChangedFile, Section, run_git};
 
@@ -71,16 +73,16 @@ pub enum LineAt {
 }
 
 impl LineAt {
-    /// Lines between two places in the same file; `None` if one is in the old
-    /// file and the other in the new.
-    fn distance(self, other: LineAt) -> Option<usize> {
-        match (self, other) {
-            (LineAt::New(a), LineAt::New(b))
-            | (LineAt::Removed { old: a, .. }, LineAt::Removed { old: b, .. }) => {
-                Some(a.abs_diff(b))
-            }
-            _ => None,
-        }
+    /// Orders lines as the diff shows them: removed ones before the line they
+    /// stood above, by their number in the old file.
+    pub fn cmp_in_diff(self, other: LineAt) -> Ordering {
+        let old_line = |at| match at {
+            LineAt::New(_) => usize::MAX,
+            LineAt::Removed { old, .. } => old,
+        };
+        self.new_line()
+            .cmp(&other.new_line())
+            .then(old_line(self).cmp(&old_line(other)))
     }
 
     /// The line in the new file to look at for this one.
@@ -97,40 +99,16 @@ pub struct Anchor {
     pub at: LineAt,
     /// The code, without its diff prefix.
     pub text: String,
-    /// `None` if no line above can serve as one.
-    pub landmark: Option<Landmark>,
+    /// The code around it, in the old file if the line was removed.
+    pub excerpt: Excerpt,
 }
 
-/// The nearest line above an anchor's that has words in it. It tells how far
-/// the code has moved when the anchor's own line was edited.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Landmark {
-    /// Its number in the new file.
-    pub line: usize,
-    pub text: String,
-}
-
-impl Landmark {
-    /// The landmark for `line` of the new file, or a line removed from above it.
-    fn above(line: usize, new_side: &[String]) -> Option<Self> {
-        let above = &new_side[..(line - 1).min(new_side.len())];
-        // Lines such as `}` are everywhere.
-        let i = above
-            .iter()
-            .rposition(|text| text.contains(char::is_alphanumeric))?;
-        Some(Landmark {
-            line: i + 1,
-            text: above[i].clone(),
-        })
-    }
-}
-
-/// Whether an anchor's line is still in the diff.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fit {
-    Same,
-    /// The line was edited or is gone, so its place is a guess by line number.
-    Changed,
+/// A line of code in the diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeLine<Text = String> {
+    pub at: LineAt,
+    /// Without its diff prefix.
+    pub text: Text,
 }
 
 /// Where an anchor's line is now.
@@ -174,12 +152,12 @@ pub enum DiffRow {
     Code {
         line: Line<'static>,
         indent: usize,
-        anchor: Anchor,
+        code: CodeLine,
     },
     /// A bar that stands for a gap and expands it.
     Gap { gap: Gap, bar: Bar },
     /// A comment, under the line it is about.
-    Remark(PlacedRemark),
+    Remark(Box<PlacedRemark>),
 }
 
 impl DiffRow {
@@ -206,6 +184,16 @@ impl DiffRow {
     /// The comment being written on this row.
     pub fn draft(&self) -> Option<&Draft> {
         self.remark()?.draft()
+    }
+
+    pub fn draft_mut(&mut self) -> Option<&mut Draft> {
+        match self {
+            DiffRow::Remark(placed) => match &mut placed.remark {
+                Remark::Draft(draft) => Some(draft),
+                Remark::Comment(_) => None,
+            },
+            DiffRow::Line { .. } | DiffRow::Code { .. } | DiffRow::Gap { .. } => None,
+        }
     }
 }
 
@@ -259,13 +247,10 @@ impl DiffLine {
         Prefixed { prefix, code }
     }
 
-    /// What a comment on this line of a file with `new_side` is anchored by.
-    fn anchor(&self, new_side: &[String]) -> Option<Anchor> {
-        let at = self.at?;
-        Some(Anchor {
-            at,
-            text: self.parts().code.to_string(),
-            landmark: Landmark::above(at.new_line(), new_side),
+    fn code(&self) -> Option<CodeLine<&str>> {
+        Some(CodeLine {
+            at: self.at?,
+            text: self.parts().code,
         })
     }
 }
@@ -365,43 +350,97 @@ fn new_side_content(file: &ChangedFile) -> Vec<String> {
     text.map_or_default(|t| t.lines().map(str::to_string).collect())
 }
 
-/// The lines of the new file that read `text`.
-fn lines_reading<'a>(text: &'a str, new_side: &'a [String]) -> impl Iterator<Item = usize> + 'a {
-    new_side
-        .iter()
-        .zip(1..)
-        .filter(move |(line, _)| *line == text)
-        .map(|(_, number)| number)
+/// The whole file on both sides of the diff. Line `n` is at index `n - 1`.
+struct Sides<'a> {
+    /// The old file. A line that is still there has its place in the new one.
+    old: Vec<CodeLine<&'a str>>,
+    new: Vec<CodeLine<&'a str>>,
 }
 
-/// Finds the line `anchor` is about: the one with the same code nearest to
-/// where it was, or failing that the line that is now in its place.
-fn place(anchor: &Anchor, hunks: &[Hunk], new_side: &[String]) -> Placement {
-    let in_hunks = hunks
-        .iter()
-        .flat_map(|h| &h.lines)
-        .filter(|line| line.parts().code == anchor.text)
-        .filter_map(|line| line.at);
-    let nearest = lines_reading(&anchor.text, new_side)
-        .map(LineAt::New)
-        .chain(in_hunks)
-        .filter(|at| at.distance(anchor.at).is_some())
-        .min_by_key(|at| at.distance(anchor.at));
-    if let Some(at) = nearest {
-        return Placement { at, fit: Fit::Same };
+impl<'a> Sides<'a> {
+    fn new(hunks: &'a [Hunk], new_side: &'a [String]) -> Self {
+        let new: Vec<CodeLine<&str>> = new_side
+            .iter()
+            .zip(1..)
+            .map(|(text, number)| CodeLine {
+                at: LineAt::New(number),
+                text: text.as_str(),
+            })
+            .collect();
+        // The file may have been written to after git read it, and end too soon.
+        let unchanged = |lines: Range<usize>| {
+            let count = lines.len();
+            new.iter().skip(lines.start - 1).take(count).cloned()
+        };
+        let mut old = Vec::new();
+        let mut next = 1;
+        for hunk in hunks {
+            old.extend(unchanged(next..hunk.new_lines.start));
+            let lines = hunk.lines.iter().filter(|l| !l.text.starts_with('+'));
+            old.extend(lines.filter_map(DiffLine::code));
+            next = hunk.new_lines.end;
+        }
+        old.extend(unchanged(next..(new.len() + 1).max(next)));
+        Sides { old, new }
     }
 
-    let was_at = anchor.at.new_line();
-    let moved_to = anchor.landmark.as_ref().and_then(|landmark| {
-        lines_reading(&landmark.text, new_side)
-            .min_by_key(|now| now.abs_diff(landmark.line))
-            .map(|now| now + was_at - landmark.line)
-    });
-    let line = moved_to.unwrap_or(was_at);
-    Placement {
-        at: LineAt::New(line.clamp(1, new_side.len().max(1))),
-        fit: Fit::Changed,
+    /// The file `at` counts lines in.
+    fn file(&self, at: LineAt) -> &[CodeLine<&'a str>] {
+        match at {
+            LineAt::New(_) => &self.new,
+            LineAt::Removed { .. } => &self.old,
+        }
     }
+
+    /// What a comment on `code` is anchored by, or `None` if that line is not
+    /// there.
+    fn anchor(&self, code: &CodeLine) -> Option<Anchor> {
+        let number = number_in_file(code.at);
+        let file = texts(self.file(code.at));
+        let is_there = file.get(number.checked_sub(1)?) == Some(&code.text.as_str());
+        is_there.then(|| Anchor {
+            at: code.at,
+            text: code.text.clone(),
+            excerpt: Excerpt::around(number, &file),
+        })
+    }
+
+    /// Finds the line `anchor` is about, or failing that its place.
+    fn place(&self, anchor: &Anchor) -> Placement {
+        let file = self.file(anchor.at);
+        let found = anchor.excerpt.find(number_in_file(anchor.at), &texts(file));
+        // The file has no such line only if it is empty.
+        let at = file.get(found.number - 1).map_or(LineAt::New(1), |l| l.at);
+        match (found.fit, anchor.at, at) {
+            (Fit::Same, LineAt::New(_), LineAt::New(_))
+            | (Fit::Same, LineAt::Removed { .. }, LineAt::Removed { .. }) => {
+                Placement { at, fit: Fit::Same }
+            }
+            // Edited, or removed then and back now.
+            _ => Placement {
+                at: LineAt::New(at.new_line().clamp(1, self.new.len().max(1))),
+                fit: Fit::Changed,
+            },
+        }
+    }
+}
+
+/// The line's number in the file it is in: the old one if it was removed.
+fn number_in_file(at: LineAt) -> usize {
+    match at {
+        LineAt::New(number) | LineAt::Removed { old: number, .. } => number,
+    }
+}
+
+fn texts<'a>(file: &[CodeLine<&'a str>]) -> Vec<&'a str> {
+    file.iter().map(|line| line.text).collect()
+}
+
+/// What a comment on `code` in the file's diff is anchored by. `None` if the
+/// file has changed and no longer has that line there.
+pub fn anchor(file: &ChangedFile, code: &CodeLine) -> Option<Anchor> {
+    let hunks = parse_diff(&git_diff(file)).hunks;
+    Sides::new(&hunks, &new_side_content(file)).anchor(code)
 }
 
 /// Where each anchor's line is in the file's diff now, in the order given.
@@ -411,7 +450,8 @@ pub fn place_all<'a>(
 ) -> Vec<Placement> {
     let hunks = parse_diff(&git_diff(file)).hunks;
     let content = new_side_content(file);
-    anchors.map(|a| place(a, &hunks, &content)).collect()
+    let sides = Sides::new(&hunks, &content);
+    anchors.map(|a| sides.place(a)).collect()
 }
 
 /// Puts each remark under its line, after those already there. One whose line
@@ -419,13 +459,13 @@ pub fn place_all<'a>(
 fn insert_remarks(rows: &mut Vec<DiffRow>, remarks: Vec<PlacedRemark>) {
     for placed in remarks {
         let line = rows.iter().position(
-            |row| matches!(row, DiffRow::Code { anchor, .. } if anchor.at == placed.placement.at),
+            |row| matches!(row, DiffRow::Code { code, .. } if code.at == placed.placement.at),
         );
         let row = line.map_or(rows.len(), |line| {
             let others = rows[line + 1..].iter().take_while(|row| row.is_remark());
             line + 1 + others.count()
         });
-        rows.insert(row, DiffRow::Remark(placed));
+        rows.insert(row, DiffRow::Remark(Box::new(placed)));
     }
 }
 
@@ -908,10 +948,11 @@ pub fn render(
     let raw = git_diff(file);
     let FileDiff { header, hunks } = parse_diff(&raw);
     let content = new_side_content(file);
+    let sides = Sides::new(&hunks, &content);
     let remarks: Vec<PlacedRemark> = remarks
         .into_iter()
         .map(|remark| PlacedRemark {
-            placement: place(remark.anchor(), &hunks, &content),
+            placement: sides.place(remark.anchor()),
             remark,
         })
         .collect();
@@ -953,11 +994,14 @@ fn code_rows(
                 number_segment(&seg, width, syntax)
                     .into_iter()
                     .zip(&seg.lines)
-                    .map(|(line, source)| match source.anchor(content) {
-                        Some(anchor) => DiffRow::Code {
+                    .map(|(line, source)| match source.code() {
+                        Some(CodeLine { at, text }) => DiffRow::Code {
                             line,
                             indent,
-                            anchor,
+                            code: CodeLine {
+                                at,
+                                text: text.to_string(),
+                            },
                         },
                         None => DiffRow::Line { line, indent },
                     }),
@@ -1212,87 +1256,99 @@ mod tests {
         );
     }
 
-    /// The anchor of the diff's line with this text, prefix included.
-    fn anchor_of(hunks: &[Hunk], text: &str) -> Anchor {
+    /// The diff's line with this text, prefix included.
+    fn code(hunks: &[Hunk], text: &str) -> CodeLine {
         let mut lines = hunks.iter().flat_map(|h| &h.lines);
-        lines
-            .find(|l| l.text == text)
-            .unwrap()
-            .anchor(&content(100))
-            .unwrap()
+        let line = lines.find(|l| l.text == text).unwrap().code().unwrap();
+        CodeLine {
+            at: line.at,
+            text: line.text.to_string(),
+        }
+    }
+
+    /// The new side of [`RAW`].
+    fn raw_content() -> Vec<String> {
+        let mut c = content(100);
+        c[9] = "changed".into();
+        c[59] = "changed".into();
+        c
     }
 
     #[test]
     fn lines_know_where_they_are() {
         let hunks = parse_diff(RAW).hunks;
         let removed = LineAt::Removed { old: 60, above: 60 };
-        assert_eq!(anchor_of(&hunks, "-line 60").at, removed);
-        assert_eq!(anchor_of(&hunks, "+changed").at, LineAt::New(10));
-        assert_eq!(anchor_of(&hunks, " line 61").at, LineAt::New(61));
+        assert_eq!(code(&hunks, "-line 60").at, removed);
+        assert_eq!(code(&hunks, "+changed").at, LineAt::New(10));
+        assert_eq!(code(&hunks, " line 61").at, LineAt::New(61));
         let raw = "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n";
-        assert_eq!(parse_diff(raw).hunks[0].lines[1].anchor(&content(1)), None);
+        assert_eq!(parse_diff(raw).hunks[0].lines[1].code(), None);
     }
 
     #[test]
-    fn anchor_follows_its_line() {
-        let anchor = Anchor {
-            at: LineAt::New(10),
-            text: "line 10".into(),
-            landmark: None,
-        };
-        // Two lines added above, and a copy of the line further away.
-        let mut c = vec!["new".to_string(), "new".to_string()];
-        c.extend(content(30));
-        c.push("line 10".into());
-        let same = |line| Placement {
-            at: LineAt::New(line),
+    fn sides_are_the_whole_file() {
+        let hunks = parse_diff(RAW).hunks;
+        let new = raw_content();
+        let sides = Sides::new(&hunks, &new);
+        assert_eq!(texts(&sides.old), content(100));
+        assert_eq!(texts(&sides.new), new);
+        assert_eq!(sides.old[59].at, LineAt::Removed { old: 60, above: 60 });
+        assert_eq!(sides.old[99].at, LineAt::New(100));
+        // A file that was cut short after git read it.
+        let short = content(3);
+        assert_eq!(Sides::new(&hunks, &short).new.len(), 3);
+        // A deleted file.
+        let hunks = parse_diff("@@ -1,2 +0,0 @@\n-a\n-b\n").hunks;
+        assert_eq!(texts(&Sides::new(&hunks, &[]).old), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn removed_line_is_placed_among_removed_lines() {
+        let hunks = parse_diff(RAW).hunks;
+        let new = raw_content();
+        let sides = Sides::new(&hunks, &new);
+        let line = code(&hunks, "-line 60");
+        let anchor = sides.anchor(&line).unwrap();
+        let same = Placement {
+            at: line.at,
             fit: Fit::Same,
         };
-        assert_eq!(place(&anchor, &[], &c), same(12));
+        assert_eq!(sides.place(&anchor), same);
 
-        // Edited: stays at its number, which the file may no longer have.
-        let changed = |line| Placement {
-            at: LineAt::New(line),
-            fit: Fit::Changed,
-        };
-        c[11] = "edited".into();
-        c.pop();
-        assert_eq!(place(&anchor, &[], &c), changed(10));
-        assert_eq!(place(&anchor, &[], &content(4)), changed(4));
-        assert_eq!(place(&anchor, &[], &[]), changed(1));
-    }
-
-    #[test]
-    fn edited_line_is_found_by_its_landmark() {
-        let mut c = content(20);
-        // Neither a brace nor a blank line can tell where the code went.
-        c[7] = "}".into();
-        c[8] = String::new();
-        let line = DiffLine {
-            text: "+line 10".into(),
-            at: Some(LineAt::New(10)),
-        };
-        let anchor = line.anchor(&c).unwrap();
-        let landmark = anchor.landmark.as_ref().unwrap();
-        assert_eq!((landmark.line, landmark.text.as_str()), (7, "line 7"));
-
-        // The line is edited, and three are added above.
-        c[9] = "edited".into();
-        c.splice(0..0, ["a", "b", "c"].map(String::from));
-        let placement = place(&anchor, &[], &c);
-        assert_eq!(placement.at, LineAt::New(13));
+        // The line is back in the new file: no longer removed.
+        let mut back = new.clone();
+        back[59] = "line 60".into();
+        let placement = Sides::new(&hunks[..1], &back).place(&anchor);
+        assert_eq!(placement.at, LineAt::New(60));
         assert_eq!(placement.fit, Fit::Changed);
-        assert_eq!(Landmark::above(1, &c), None);
     }
 
     #[test]
-    fn removed_anchor_only_matches_removed_lines() {
+    fn a_line_that_changed_since_it_was_shown_gets_no_anchor() {
         let hunks = parse_diff(RAW).hunks;
-        let anchor = anchor_of(&hunks, "-line 60");
-        // The same code elsewhere in the new file is not the removed line.
-        let mut c = content(100);
-        c[79] = "line 60".into();
-        assert_eq!(place(&anchor, &hunks, &c).at, anchor.at);
-        assert_eq!(place(&anchor, &hunks[..1], &c).fit, Fit::Changed);
+        let line = code(&hunks, " line 61");
+        assert!(Sides::new(&hunks, &raw_content()).anchor(&line).is_some());
+        assert!(Sides::new(&hunks, &content(20)).anchor(&line).is_none());
+    }
+
+    #[test]
+    fn diff_order_puts_removed_lines_first() {
+        let removed = |old, above| LineAt::Removed { old, above };
+        let mut lines = vec![
+            LineAt::New(2),
+            removed(30, 1),
+            LineAt::New(1),
+            removed(2, 1),
+        ];
+        lines.sort_by(|a, b| a.cmp_in_diff(*b));
+        assert_eq!(
+            lines,
+            vec![
+                removed(2, 1),
+                removed(30, 1),
+                LineAt::New(1),
+                LineAt::New(2)
+            ]
+        );
     }
 }

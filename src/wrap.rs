@@ -7,11 +7,12 @@
 use std::ops::Range;
 
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Columns `c` takes on screen. Control characters take none: ratatui drops
 /// them when drawing.
-pub fn char_width(c: char) -> usize {
+fn char_width(c: char) -> usize {
     if c.is_control() {
         0
     } else {
@@ -94,12 +95,27 @@ pub fn height(line: &Line<'static>, indent: usize, width: usize) -> usize {
     }
 }
 
+/// Columns a grapheme, what a reader takes for one character, takes on screen.
+/// That can be less than its characters take on their own, as in joined emoji.
+fn grapheme_width(grapheme: &str) -> usize {
+    if grapheme.contains(char::is_control) {
+        0
+    } else {
+        grapheme.width()
+    }
+}
+
+/// Columns `text`, of one row, takes on screen.
+pub fn prose_width(text: &str) -> usize {
+    text.graphemes(true).map(grapheme_width).sum()
+}
+
 /// Splits prose into rows of at most `width` columns, as byte ranges of `text`.
 /// Breaks after a space where it can, and at every newline, which is in no row.
 /// The space a row breaks after may stand one column past `width`.
 ///
-/// Text that ends in such a space gets one more, empty, row, so that there is
-/// always room for a caret at the end.
+/// If text, or a line of it, ends in such a space, an empty row follows, so that
+/// there is always room for a caret at the end.
 pub fn wrap_words(text: &str, width: usize) -> Vec<Range<usize>> {
     let mut rows = Vec::new();
     let mut start = 0;
@@ -107,16 +123,20 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<Range<usize>> {
     // Where the current word starts, and the columns it takes so far.
     let mut word = 0;
     let mut word_used = 0;
-    for (i, c) in text.char_indices() {
-        if c == '\n' {
+    for (i, grapheme) in text.grapheme_indices(true) {
+        if grapheme == "\n" {
             rows.push(start..i);
+            if used > width && text[..i].ends_with(' ') {
+                rows.push(i..i);
+            }
             (start, used) = (i + 1, 0);
             (word, word_used) = (i + 1, 0);
             continue;
         }
-        let w = char_width(c);
-        let limit = if c == ' ' { width + 1 } else { width };
-        // A row always takes at least one character, however wide.
+        let is_space = grapheme == " ";
+        let w = grapheme_width(grapheme);
+        let limit = if is_space { width + 1 } else { width };
+        // A row always takes at least one grapheme, however wide.
         while used > 0 && used + w > limit {
             if word > start {
                 rows.push(start..word);
@@ -129,7 +149,7 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<Range<usize>> {
         }
         used += w;
         word_used += w;
-        if c == ' ' {
+        if is_space {
             (word, word_used) = (i + 1, 0);
         }
     }
@@ -214,6 +234,9 @@ mod tests {
         assert_eq!(rows("ab cdefghi", 4), vec!["ab ", "cdef", "ghi"]);
         // Room for a caret after a space that stands past the width.
         assert_eq!(rows("abcd ", 4), vec!["abcd ", ""]);
+        assert_eq!(rows("abcd \nx", 4), vec!["abcd ", "", "x"]);
         assert_eq!(rows("你好", 1), vec!["你", "好"]);
+        // Joined emoji are drawn as one.
+        assert_eq!(rows("👨‍👩‍👧👨‍👩‍👧 a", 4), vec!["👨‍👩‍👧👨‍👩‍👧 ", "a"]);
     }
 }

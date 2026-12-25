@@ -3,6 +3,7 @@
 mod clipboard;
 mod comment;
 mod diff;
+mod excerpt;
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Write, stdout};
@@ -81,12 +82,12 @@ impl Section {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum EditKind {
     Modified,
     Added,
     Deleted,
-    Renamed,
+    Renamed { from: String },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -96,13 +97,13 @@ struct LineCounts {
 }
 
 /// What git reports about a tracked file's change.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Edit {
     kind: EditKind,
     lines: LineCounts,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Change {
     Staged(Edit),
     Unstaged(Edit),
@@ -123,6 +124,15 @@ struct FileId {
 }
 
 impl ChangedFile {
+    fn was_renamed_from(&self, path: &str) -> bool {
+        match &self.change {
+            Change::Staged(edit) | Change::Unstaged(edit) => {
+                matches!(&edit.kind, EditKind::Renamed { from } if from == path)
+            }
+            Change::Untracked => false,
+        }
+    }
+
     fn section(&self) -> Section {
         match self.change {
             Change::Staged(_) => Section::Staged,
@@ -194,32 +204,26 @@ impl GitState {
     }
 
     /// Finds the row of a file, or failing that of its path in any section (a
-    /// file that was just staged moves from Unstaged to Staged).
+    /// file that was just staged moves from Unstaged to Staged), or of the file
+    /// it was renamed to.
     fn find_row(&self, id: &FileId) -> Option<usize> {
         let rows = self.rows();
         let find = |wanted: &dyn Fn(&ChangedFile) -> bool| {
             rows.iter().position(|row| row.file().is_some_and(wanted))
         };
-        find(&|f| f.path == id.path && f.section() == id.section)
-            .or_else(|| find(&|f| f.path == id.path))
+        let find_path = |path: &str| {
+            find(&|f| f.path == path && f.section() == id.section)
+                .or_else(|| find(&|f| f.path == path))
+        };
+        find_path(&id.path).or_else(|| {
+            let renamed = self.files.iter().find(|f| f.was_renamed_from(&id.path))?;
+            find_path(&renamed.path)
+        })
     }
 
     /// The file whose diff shows what belongs to `id`, found like [`Self::find_row`].
     fn shown_file(&self, id: &FileId) -> Option<&ChangedFile> {
         self.file_at_row(self.find_row(id)?)
-    }
-
-    /// The comments that show in a file's diff.
-    fn comments_on<'a>(
-        &self,
-        file: &ChangedFile,
-        comments: &'a [Comment],
-    ) -> impl Iterator<Item = &'a Comment> {
-        let id = file.id();
-        comments.iter().filter(move |c| {
-            // Looking the file up is slow, so rule out other paths first.
-            c.file.path == id.path && self.shown_file(&c.file).is_some_and(|f| f.id() == id)
-        })
     }
 }
 
@@ -242,8 +246,11 @@ impl LongLines {
     }
 }
 
-/// The open diff, which is that of the file selected in the list.
+/// The open diff.
 struct DiffView {
+    /// The file it is of: the one selected in the list, unless that file is gone
+    /// and the diff only stays for the comment being written on it.
+    file: ChangedFile,
     rows: Vec<diff::DiffRow>,
     /// The row under the cursor.
     cursor: usize,
@@ -258,6 +265,8 @@ struct DiffView {
 /// What came of a command, for the title bar.
 enum Notice {
     Done(String),
+    /// Why nothing happened.
+    Hint(String),
     Failed(String),
 }
 
@@ -297,12 +306,11 @@ pub(crate) fn run_git(args: &[&str]) -> Option<String> {
 /// The rows of a file's diff, with its comments and the `draft` being written.
 fn render_diff(app: &App, file: &ChangedFile, draft: Option<Draft>) -> Vec<diff::DiffRow> {
     let none = BTreeSet::new();
-    let revealed = app.expansions.get(&file.id()).unwrap_or(&none);
+    let id = file.id();
+    let revealed = app.expansions.get(&id).unwrap_or(&none);
     let edited = draft.as_ref().and_then(|d| d.replaces.clone());
     // A draft goes last, so that it is right under what was there already.
-    let remarks = app
-        .git_state
-        .comments_on(file, &app.comments)
+    let remarks = comment::on_file(&app.comments, &id)
         .filter(|c| Some(*c) != edited.as_ref())
         .cloned()
         .map(Remark::Comment)
@@ -326,14 +334,14 @@ fn rerender(app: &mut App, draft: Option<Draft>) {
 // ---------------------------------------------------------------------------
 
 /// The colored letter in front of a file's path.
-fn status_mark(change: Change) -> Span<'static> {
+fn status_mark(change: &Change) -> Span<'static> {
     let t = theme::current();
     let (letter, color) = match change {
-        Change::Staged(edit) | Change::Unstaged(edit) => match edit.kind {
+        Change::Staged(edit) | Change::Unstaged(edit) => match &edit.kind {
             EditKind::Modified => ("M ", t.modified),
             EditKind::Added => ("A ", t.added),
             EditKind::Deleted => ("D ", t.removed),
-            EditKind::Renamed => ("R ", t.renamed),
+            EditKind::Renamed { .. } => ("R ", t.renamed),
         },
         Change::Untracked => ("? ", t.untracked),
     };
@@ -362,6 +370,7 @@ fn notice_span(notice: &Notice) -> Span<'static> {
     let t = theme::current();
     let (text, color) = match notice {
         Notice::Done(text) => (text, t.added),
+        Notice::Hint(text) => (text, t.modified),
         Notice::Failed(text) => (text, t.error),
     };
     Span::styled(format!("   {text}"), Style::default().fg(color))
@@ -403,7 +412,7 @@ fn build_diff_title(app: &App) -> Line<'static> {
     let mut spans = title_prefix(&app.branch);
     spans.push(Span::raw("  "));
     if let Some(f) = selected_file(app) {
-        let comments = app.git_state.comments_on(f, &app.comments).count();
+        let comments = comment::on_file(&app.comments, &f.id()).count();
         spans.extend(file_spans(f, Modifier::BOLD, comments));
     }
     Line::from(spans)
@@ -425,7 +434,7 @@ fn build_list_lines(state: &GitState, comments: &[Comment]) -> Vec<Line<'static>
             )),
             ListRow::File(file) => {
                 let mut spans = vec![Span::raw(" ")];
-                let comments = state.comments_on(file, comments).count();
+                let comments = comment::on_file(comments, &file.id()).count();
                 spans.extend(file_spans(file, Modifier::empty(), comments));
                 Line::from(spans)
             }
@@ -439,10 +448,10 @@ fn file_spans(f: &ChangedFile, path_modifier: Modifier, comments: usize) -> Vec<
     let t = theme::current();
     let path_style = Style::default().fg(t.text).add_modifier(path_modifier);
     let mut spans = vec![
-        status_mark(f.change),
+        status_mark(&f.change),
         Span::styled(f.path.clone(), path_style),
     ];
-    if let Change::Staged(edit) | Change::Unstaged(edit) = f.change
+    if let Change::Staged(edit) | Change::Unstaged(edit) = &f.change
         && edit.lines != LineCounts::default()
     {
         let LineCounts { added, removed } = edit.lines;
@@ -831,11 +840,21 @@ fn parse_args() -> Invocation {
                 }
                 std::process::exit(0);
             }
-            "comments" => match args.next().as_deref() {
-                None => return Invocation::PrintComments,
-                Some("--clear") => return Invocation::ClearComments,
-                Some(other) => fail(format!("unknown argument '{other}'\n\n{USAGE}")),
-            },
+            "comments" => {
+                let rest: Vec<String> = args.collect();
+                match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                    [] => return Invocation::PrintComments,
+                    ["--clear"] => return Invocation::ClearComments,
+                    ["-h" | "--help"] => {
+                        println!("{USAGE}");
+                        std::process::exit(0);
+                    }
+                    _ => fail(format!(
+                        "unexpected arguments '{}'\n\n{USAGE}",
+                        rest.join(" ")
+                    )),
+                }
+            }
             "--theme" => match args.next() {
                 Some(name) => from_arg = Some(name),
                 None => fail("--theme needs a name".into()),
@@ -863,7 +882,7 @@ fn parse_args() -> Invocation {
 }
 
 fn print_comments(store: &comment::Store) -> io::Result<()> {
-    let comments = store.load().unwrap_or_else(|e| {
+    let mut comments = store.load().unwrap_or_else(|e| {
         eprintln!("drift: can't read {}: {e}", store.path().display());
         std::process::exit(1);
     });
@@ -871,8 +890,15 @@ fn print_comments(store: &comment::Store) -> io::Result<()> {
         eprintln!("drift: no comments");
         return Ok(());
     }
-    let markdown = comment::to_markdown(&comments, &fetch_git_state());
-    stdout().write_all(markdown.as_bytes())
+    // Not saved, so that this only reads and works in a read-only sandbox.
+    let state = fetch_git_state();
+    comment::follow_files(&mut comments, &state);
+    let markdown = comment::to_markdown(&comments, &state);
+    match stdout().write_all(markdown.as_bytes()) {
+        // The reader, such as `head`, has seen enough.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
 }
 
 fn main() -> io::Result<()> {
@@ -1026,41 +1052,46 @@ fn nearest_file_row(state: &GitState, row: usize) -> Option<usize> {
 }
 
 fn refresh_state(app: &mut App) {
+    app.branch = fetch_branch();
+    show_state(app, fetch_git_state());
+}
+
+/// Shows a new state of the repository, and keeps the place in it.
+fn show_state(app: &mut App, git_state: GitState) {
     let current = selected_file(app).map(ChangedFile::id);
     let previous_row = app.list_state.selected();
 
-    let draft = open_draft(app).cloned();
-
-    app.git_state = fetch_git_state();
-    app.branch = fetch_branch();
+    app.git_state = git_state;
     load_comments(app);
 
-    // Keep the cursor on the same file (same section if possible).
+    // Keep the cursor on the same file (same section if possible), or if it is
+    // gone, on the nearest remaining one.
     let found = current.as_ref().and_then(|id| app.git_state.find_row(id));
-    if found.is_some() {
-        app.list_state.select(found);
-    } else {
-        // The file is gone: select the nearest remaining file, and leave a
-        // diff that no longer exists.
-        app.list_state
-            .select(nearest_file_row(&app.git_state, previous_row.unwrap_or(0)));
-        if let Some(id) = current {
-            app.view = AppView::List;
-            // What was typed so far must not go with it.
-            if let Some(draft) = &draft
-                && let Some(comment) = draft.finish(id)
-                && replace_comment(app, draft.replaces.as_ref(), Some(comment))
-            {
-                app.notice = Some(Notice::Done("file is gone; comment saved".into()));
-            }
-        }
-    }
+    let nearest = || nearest_file_row(&app.git_state, previous_row.unwrap_or(0));
+    app.list_state.select(found.or_else(nearest));
 
     // Refresh diff content if in diff view
-    let on_gap = match &app.view {
-        AppView::Diff(view) => view.gap_at_cursor(),
-        AppView::List => return,
+    let AppView::Diff(view) = &mut app.view else {
+        return;
     };
+    let Some(file) = found.and_then(|row| app.git_state.file_at_row(row)) else {
+        // Leave a diff that no longer exists. But a comment being written stays
+        // open until it is saved or cancelled: what is typed next is still meant
+        // for it, and not for the list.
+        if view.draft().is_some() {
+            let text = "the file has no changes anymore; you can still save";
+            app.notice = Some(Notice::Hint(text.into()));
+        } else {
+            app.view = AppView::List;
+        }
+        return;
+    };
+    view.file = file.clone();
+    let on_gap = view.gap_at_cursor();
+    let mut draft = view.draft().cloned();
+    if let Some(draft) = &mut draft {
+        draft.move_to(&file.id());
+    }
     rerender(app, draft);
     // Keep the cursor on the gap it was on, if that gap still overlaps.
     if let Some(old) = on_gap
@@ -1080,13 +1111,13 @@ enum KeyAction {
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        return KeyAction::Quit;
-    }
     app.notice = None;
     if open_draft(app).is_some() {
         handle_draft_key(app, key);
         return KeyAction::None;
+    }
+    if is_ctrl_c(key) {
+        return KeyAction::Quit;
     }
 
     match &mut app.view {
@@ -1179,6 +1210,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
     KeyAction::None
 }
 
+fn is_ctrl_c(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c')
+}
+
 /// Keys while a comment is being written.
 fn handle_draft_key(app: &mut App, key: KeyEvent) {
     let Some(Draft { input, .. }) = open_draft(app) else {
@@ -1187,6 +1222,7 @@ fn handle_draft_key(app: &mut App, key: KeyEvent) {
     let command = KeyModifiers::CONTROL | KeyModifiers::ALT;
     match key.code {
         KeyCode::Esc => close_draft(app),
+        _ if is_ctrl_c(key) => close_draft(app),
         // Not every terminal tells Alt+Enter from Enter; Ctrl+j works in all.
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => input.insert("\n"),
         KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => input.insert("\n"),
@@ -1209,12 +1245,25 @@ fn handle_draft_key(app: &mut App, key: KeyEvent) {
 // Comments
 // ---------------------------------------------------------------------------
 
-/// Reads the comments again. If that fails, keeps those it has and says so.
+/// Reads the comments again and moves them along with their files. If that
+/// fails, keeps those it has and says so.
 fn load_comments(app: &mut App) {
     match app.comment_store.load() {
         Ok(comments) => app.comments = comments,
-        Err(e) => app.notice = Some(Notice::Failed(format!("can't read comments: {e}"))),
+        Err(e) => {
+            app.notice = Some(Notice::Failed(format!("can't read comments: {e}")));
+            return;
+        }
     }
+    if comment::follow_files(&mut app.comments, &app.git_state) == comment::Followed::Moved
+        && let Err(e) = app.comment_store.save(&app.comments)
+    {
+        app.notice = Some(save_failed(&e));
+    }
+}
+
+fn save_failed(e: &io::Error) -> Notice {
+    Notice::Failed(format!("can't save comments: {e}"))
 }
 
 /// Changes the stored comments, see [`comment::Store::replace`]. Returns whether
@@ -1226,7 +1275,7 @@ fn replace_comment(app: &mut App, old: Option<&Comment>, new: Option<Comment>) -
             true
         }
         Err(e) => {
-            app.notice = Some(Notice::Failed(format!("can't save comments: {e}")));
+            app.notice = Some(save_failed(&e));
             false
         }
     }
@@ -1246,31 +1295,39 @@ fn start_draft(app: &mut App) {
     let AppView::Diff(view) = &app.view else {
         return;
     };
-    let draft = match view.comment_at_cursor() {
-        Some(comment) => Some(Draft::edit(comment.clone())),
-        None => view.anchor_at_cursor().cloned().map(Draft::new),
-    };
-    if draft.is_some() {
-        rerender(app, draft);
+    let draft = if let Some(comment) = view.comment_at_cursor() {
+        Ok(Draft::edit(comment.clone()))
+    } else if let Some(code) = view.code_at_cursor() {
+        diff::anchor(&view.file, code)
+            .map(|anchor| Draft::new(view.file.id(), anchor))
+            .ok_or("the file no longer has this line")
     } else {
-        app.notice = Some(Notice::Done("move to a line of code to comment".into()));
+        Err("move to a line of code to comment")
+    };
+    match draft {
+        Ok(draft) => rerender(app, Some(draft)),
+        Err(hint) => app.notice = Some(Notice::Hint(hint.into())),
     }
 }
 
 /// Saves the comment being written. It stays open if that fails.
 fn save_draft(app: &mut App) {
-    let Some(file) = selected_file(app).map(ChangedFile::id) else {
-        return;
-    };
     let Some(draft) = open_draft(app).cloned() else {
         return;
     };
-    if replace_comment(app, draft.replaces.as_ref(), draft.finish(file)) {
+    if replace_comment(app, draft.replaces.as_ref(), draft.finish()) {
         close_draft(app);
     }
 }
 
+/// Closes the comment being written, and also the diff if its file is gone.
 fn close_draft(app: &mut App) {
+    if let AppView::Diff(view) = &app.view
+        && app.git_state.shown_file(&view.file.id()).is_none()
+    {
+        app.view = AppView::List;
+        return;
+    }
     rerender(app, None);
     if let AppView::Diff(view) = &mut app.view {
         view.step_back_to_line();
@@ -1286,6 +1343,7 @@ fn delete_comment_at_cursor(app: &mut App) {
         .get(view.cursor)
         .is_some_and(diff::DiffRow::is_remark);
     let Some(comment) = view.comment_at_cursor().cloned() else {
+        app.notice = Some(Notice::Hint("move to a comment to delete it".into()));
         return;
     };
     if replace_comment(app, Some(&comment), None) {
@@ -1299,7 +1357,7 @@ fn delete_comment_at_cursor(app: &mut App) {
 /// Copies all comments as markdown.
 fn copy_comments(app: &mut App) {
     if app.comments.is_empty() {
-        app.notice = Some(Notice::Done("no comments to copy".into()));
+        app.notice = Some(Notice::Hint("no comments to copy".into()));
         return;
     }
     let markdown = comment::to_markdown(&app.comments, &app.git_state);
@@ -1312,8 +1370,12 @@ fn copy_comments(app: &mut App) {
     });
 }
 
+/// The file of the open diff, or else the one selected in the list.
 fn selected_file(app: &App) -> Option<&ChangedFile> {
-    app.git_state.file_at_row(app.list_state.selected()?)
+    match &app.view {
+        AppView::Diff(view) => Some(&view.file),
+        AppView::List => app.git_state.file_at_row(app.list_state.selected()?),
+    }
 }
 
 /// Moves the list's cursor `delta` rows, over section headers.
@@ -1349,9 +1411,10 @@ fn is_gap(row: &diff::DiffRow) -> bool {
 }
 
 impl DiffView {
-    fn new(rows: Vec<diff::DiffRow>) -> Self {
+    fn new(file: ChangedFile, rows: Vec<diff::DiffRow>) -> Self {
         let first_gap = rows.iter().position(is_gap);
         DiffView {
+            file,
             rows,
             cursor: first_gap.unwrap_or(0),
             scroll: 0,
@@ -1379,13 +1442,7 @@ impl DiffView {
     }
 
     fn draft_mut(&mut self) -> Option<&mut Draft> {
-        match self.rows.get_mut(self.cursor)? {
-            diff::DiffRow::Remark(diff::PlacedRemark {
-                remark: Remark::Draft(draft),
-                ..
-            }) => Some(draft),
-            _ => None,
-        }
+        self.rows.get_mut(self.cursor)?.draft_mut()
     }
 
     /// The comment under the cursor, or else the one on the line under the
@@ -1397,15 +1454,14 @@ impl DiffView {
             Some(placed) => placed.comment(),
             None => rows
                 .map_while(diff::DiffRow::remark)
-                .find(|placed| placed.placement.fit == diff::Fit::Same)?
+                .find(|placed| placed.placement.fit == excerpt::Fit::Same)?
                 .comment(),
         }
     }
 
-    /// The line of code under the cursor, as a comment on it is anchored.
-    fn anchor_at_cursor(&self) -> Option<&diff::Anchor> {
+    fn code_at_cursor(&self) -> Option<&diff::CodeLine> {
         match self.rows.get(self.cursor)? {
-            diff::DiffRow::Code { anchor, .. } => Some(anchor),
+            diff::DiffRow::Code { code, .. } => Some(code),
             _ => None,
         }
     }
@@ -1522,7 +1578,7 @@ fn expand_at_cursor(app: &mut App, dir: diff::ExpandDir) {
 
 fn open_diff(app: &mut App) {
     if let Some(file) = selected_file(app) {
-        app.view = AppView::Diff(DiffView::new(render_diff(app, file, None)));
+        app.view = AppView::Diff(DiffView::new(file.clone(), render_diff(app, file, None)));
     }
 }
 
@@ -1624,28 +1680,150 @@ mod tests {
     }
 
     #[test]
-    fn comments_show_in_one_section() {
-        let comment = |section| Comment {
-            file: id("a.rs", section),
-            anchor: diff::Anchor {
-                at: diff::LineAt::New(1),
-                text: String::new(),
-                landmark: None,
-            },
-            text: "why?".into(),
+    fn find_row_follows_renames() {
+        let renamed = file("new.rs", |edit| {
+            Change::Staged(Edit {
+                kind: EditKind::Renamed {
+                    from: "old.rs".into(),
+                },
+                ..edit
+            })
+        });
+        // Renamed in the index and edited since. Rows: 1 staged, 3 unstaged.
+        let state = GitState {
+            files: vec![renamed, file("new.rs", Change::Unstaged)],
         };
-        let counts = |files: Vec<ChangedFile>, comments: &[Comment]| -> Vec<usize> {
-            let state = GitState { files };
-            let count = |f| state.comments_on(f, comments).count();
-            state.files.iter().map(count).collect()
+        assert_eq!(state.find_row(&id("old.rs", Section::Unstaged)), Some(3));
+        assert_eq!(state.find_row(&id("old.rs", Section::Staged)), Some(1));
+        assert_eq!(state.find_row(&id("other.rs", Section::Staged)), None);
+    }
+
+    /// An app showing `a.rs` and `b.rs`, with an empty comment store. Neither
+    /// file exists, so their diffs hold nothing but comments.
+    fn app(store_name: &str) -> App {
+        let git_dir =
+            std::env::temp_dir().join(format!("drift-{store_name}-{}", std::process::id()));
+        let store = comment::Store::new(&git_dir);
+        store.clear().unwrap();
+        App {
+            git_state: two_files(),
+            branch: "main".into(),
+            list_state: ListState::default().with_selected(Some(1)),
+            view: AppView::List,
+            long_lines: LongLines::Wrap,
+            expansions: HashMap::new(),
+            comments: Vec::new(),
+            comment_store: store,
+            notice: None,
+            watch_error: None,
+        }
+    }
+
+    fn two_files() -> GitState {
+        GitState {
+            files: vec![
+                file("a.rs", Change::Unstaged),
+                file("b.rs", Change::Unstaged),
+            ],
+        }
+    }
+
+    /// Opens the diff of the selected file with a comment being written.
+    fn open_with_draft(app: &mut App) {
+        open_diff(app);
+        let file = selected_file(app).unwrap().id();
+        let code = ["one", "two"];
+        let anchor = diff::Anchor {
+            at: diff::LineAt::New(1),
+            text: "one".into(),
+            excerpt: excerpt::Excerpt::around(1, &code),
         };
-        let comments = [comment(Section::Unstaged)];
-        // Partially staged: only in the section it was written in.
-        let both = vec![file("a.rs", Change::Staged), file("a.rs", Change::Unstaged)];
-        assert_eq!(counts(both, &comments), vec![0, 1]);
-        // Fully staged since: moves along.
-        let staged = vec![file("a.rs", Change::Staged), file("b.rs", Change::Staged)];
-        assert_eq!(counts(staged, &comments), vec![1, 0]);
+        rerender(app, Some(Draft::new(file, anchor)));
+        assert!(open_draft(app).is_some());
+    }
+
+    /// Types `text` and returns what drift was asked to do besides.
+    fn type_text(app: &mut App, text: &str) -> Vec<KeyAction> {
+        let keys = text.chars().map(|c| KeyEvent::from(KeyCode::Char(c)));
+        keys.map(|key| handle_key(app, key))
+            .filter(|action| !matches!(action, KeyAction::None))
+            .collect()
+    }
+
+    #[test]
+    fn typing_goes_on_when_the_file_is_gone() {
+        let mut app = app("gone");
+        open_with_draft(&mut app);
+        assert!(type_text(&mut app, "a qu").is_empty());
+        let only_b = GitState {
+            files: vec![file("b.rs", Change::Unstaged)],
+        };
+        show_state(&mut app, only_b);
+        // In the list these would quit, stage and open the editor.
+        assert!(type_text(&mut app, "ick eye").is_empty());
+        handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(app.view, AppView::List));
+        assert_eq!(app.comments.len(), 1);
+        assert_eq!(app.comments[0].text, "a quick eye");
+        assert_eq!(app.comments[0].file, id("a.rs", Section::Unstaged));
+    }
+
+    #[test]
+    fn draft_survives_a_file_that_comes_back() {
+        let mut app = app("back");
+        open_with_draft(&mut app);
+        type_text(&mut app, "half ");
+        show_state(&mut app, GitState::default());
+        show_state(&mut app, two_files());
+        type_text(&mut app, "typed");
+        assert_eq!(selected_file(&app).unwrap().path, "a.rs");
+        handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(app.view, AppView::Diff(_)));
+        assert_eq!(app.comments[0].text, "half typed");
+    }
+
+    #[test]
+    fn edited_comment_is_not_doubled_when_its_file_is_staged() {
+        let mut app = app("staged");
+        open_with_draft(&mut app);
+        type_text(&mut app, "first");
+        handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        handle_key(&mut app, KeyEvent::from(KeyCode::Char('c')));
+        type_text(&mut app, " second");
+        let staged = GitState {
+            files: vec![file("a.rs", Change::Staged)],
+        };
+        show_state(&mut app, staged);
+        handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.comments.len(), 1);
+        assert_eq!(app.comments[0].text, "first second");
+        assert_eq!(app.comments[0].file, id("a.rs", Section::Staged));
+    }
+
+    #[test]
+    fn ctrl_c_cancels_a_comment_before_it_quits() {
+        let mut app = app("ctrl-c");
+        open_with_draft(&mut app);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(handle_key(&mut app, ctrl_c), KeyAction::None));
+        assert!(open_draft(&mut app).is_none());
+        assert!(matches!(handle_key(&mut app, ctrl_c), KeyAction::Quit));
+    }
+
+    #[test]
+    fn draft_stays_open_when_saving_fails() {
+        let mut app = app("fails");
+        open_with_draft(&mut app);
+        type_text(&mut app, "keep me");
+        let path = app.comment_store.path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not json").unwrap();
+        show_state(&mut app, GitState::default());
+        handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(app.notice, Some(Notice::Failed(_))));
+        app.comment_store.clear().unwrap();
+        handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.comments[0].text, "keep me");
     }
 
     #[test]
