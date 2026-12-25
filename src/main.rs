@@ -1,9 +1,11 @@
 //! drift: a terminal view of a git repository's changes that keeps up as they happen.
 
+mod clipboard;
+mod comment;
 mod diff;
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::{self, stdout};
+use std::io::{self, Write, stdout};
 use std::ops::Range;
 use std::path::Path;
 use std::process::Command;
@@ -11,8 +13,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
-    MouseButton, MouseEvent, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -27,11 +29,13 @@ use ratatui::widgets::{
     List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 use ratatui::{Frame, Terminal};
+use serde::{Deserialize, Serialize};
 
 mod status;
 mod theme;
 mod watch;
 mod wrap;
+use comment::{Comment, Draft, Remark};
 use status::fetch_git_state;
 
 // ---------------------------------------------------------------------------
@@ -39,7 +43,7 @@ use status::fetch_git_state;
 // ---------------------------------------------------------------------------
 
 /// Where the list shows a file. A partially staged file is in two sections.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Section {
     Staged,
     Unstaged,
@@ -112,7 +116,7 @@ struct ChangedFile {
 }
 
 /// Names one entry of the list, also after git's state was read again.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct FileId {
     path: String,
     section: Section,
@@ -199,6 +203,24 @@ impl GitState {
         find(&|f| f.path == id.path && f.section() == id.section)
             .or_else(|| find(&|f| f.path == id.path))
     }
+
+    /// The file whose diff shows what belongs to `id`, found like [`Self::find_row`].
+    fn shown_file(&self, id: &FileId) -> Option<&ChangedFile> {
+        self.file_at_row(self.find_row(id)?)
+    }
+
+    /// The comments that show in a file's diff.
+    fn comments_on<'a>(
+        &self,
+        file: &ChangedFile,
+        comments: &'a [Comment],
+    ) -> impl Iterator<Item = &'a Comment> {
+        let id = file.id();
+        comments.iter().filter(move |c| {
+            // Looking the file up is slow, so rule out other paths first.
+            c.file.path == id.path && self.shown_file(&c.file).is_some_and(|f| f.id() == id)
+        })
+    }
 }
 
 /// Revealed new-side line numbers of each file's diff.
@@ -233,6 +255,12 @@ struct DiffView {
     viewport_height: usize,
 }
 
+/// What came of a command, for the title bar.
+enum Notice {
+    Done(String),
+    Failed(String),
+}
+
 enum AppView {
     List,
     Diff(DiffView),
@@ -245,6 +273,10 @@ struct App {
     view: AppView,
     long_lines: LongLines,
     expansions: Expansions,
+    comments: Vec<Comment>,
+    comment_store: comment::Store,
+    /// Shown until the next key.
+    notice: Option<Notice>,
     /// Set when the file watcher could not start, so changes won't auto-refresh.
     watch_error: Option<String>,
 }
@@ -262,9 +294,31 @@ pub(crate) fn run_git(args: &[&str]) -> Option<String> {
     }
 }
 
-fn render_diff(expansions: &Expansions, file: &ChangedFile) -> Vec<diff::DiffRow> {
+/// The rows of a file's diff, with its comments and the `draft` being written.
+fn render_diff(app: &App, file: &ChangedFile, draft: Option<Draft>) -> Vec<diff::DiffRow> {
     let none = BTreeSet::new();
-    diff::render(file, expansions.get(&file.id()).unwrap_or(&none))
+    let revealed = app.expansions.get(&file.id()).unwrap_or(&none);
+    let edited = draft.as_ref().and_then(|d| d.replaces.clone());
+    // A draft goes last, so that it is right under what was there already.
+    let remarks = app
+        .git_state
+        .comments_on(file, &app.comments)
+        .filter(|c| Some(*c) != edited.as_ref())
+        .cloned()
+        .map(Remark::Comment)
+        .chain(draft.map(Remark::Draft))
+        .collect();
+    diff::render(file, revealed, remarks)
+}
+
+/// Renders the open diff again, with `draft` in it.
+fn rerender(app: &mut App, draft: Option<Draft>) {
+    if let Some(file) = selected_file(app) {
+        let rows = render_diff(app, file, draft);
+        if let AppView::Diff(view) = &mut app.view {
+            view.set_rows(rows);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -298,9 +352,25 @@ fn title_prefix(branch: &str) -> Vec<Span<'static>> {
     ]
 }
 
-fn build_title(branch: &str, state: &GitState, watch_error: Option<&str>) -> Line<'static> {
+/// How many comments there are, as the list and both titles show it.
+fn comment_count(n: usize) -> Option<Span<'static>> {
+    let style = Style::default().fg(theme::current().accent);
+    (n > 0).then(|| Span::styled(format!("  {}", comment::count_label(n)), style))
+}
+
+fn notice_span(notice: &Notice) -> Span<'static> {
     let t = theme::current();
-    let mut spans = title_prefix(branch);
+    let (text, color) = match notice {
+        Notice::Done(text) => (text, t.added),
+        Notice::Failed(text) => (text, t.error),
+    };
+    Span::styled(format!("   {text}"), Style::default().fg(color))
+}
+
+fn build_title(app: &App) -> Line<'static> {
+    let t = theme::current();
+    let state = &app.git_state;
+    let mut spans = title_prefix(&app.branch);
 
     spans.push(Span::raw(if state.files.is_empty() { " " } else { "  " }));
     for section in Section::ALL {
@@ -314,7 +384,10 @@ fn build_title(branch: &str, state: &GitState, watch_error: Option<&str>) -> Lin
         }
     }
 
-    if let Some(err) = watch_error {
+    // All of them, also those on files that are no longer in the list.
+    spans.extend(comment_count(app.comments.len()));
+
+    if let Some(err) = &app.watch_error {
         spans.push(Span::styled(
             format!(" auto-refresh off: {err} "),
             Style::default().fg(t.error),
@@ -326,16 +399,17 @@ fn build_title(branch: &str, state: &GitState, watch_error: Option<&str>) -> Lin
 
 /// The diff view's title: the list's title prefix, then the file as the list
 /// shows it.
-fn build_diff_title(branch: &str, file: Option<&ChangedFile>) -> Line<'static> {
-    let mut spans = title_prefix(branch);
+fn build_diff_title(app: &App) -> Line<'static> {
+    let mut spans = title_prefix(&app.branch);
     spans.push(Span::raw("  "));
-    if let Some(f) = file {
-        spans.extend(file_spans(f, Modifier::BOLD));
+    if let Some(f) = selected_file(app) {
+        let comments = app.git_state.comments_on(f, &app.comments).count();
+        spans.extend(file_spans(f, Modifier::BOLD, comments));
     }
     Line::from(spans)
 }
 
-fn build_list_lines(state: &GitState) -> Vec<Line<'static>> {
+fn build_list_lines(state: &GitState, comments: &[Comment]) -> Vec<Line<'static>> {
     let rows = state.rows();
     if rows.is_empty() {
         let dim = Style::default().fg(theme::current().dim);
@@ -351,15 +425,17 @@ fn build_list_lines(state: &GitState) -> Vec<Line<'static>> {
             )),
             ListRow::File(file) => {
                 let mut spans = vec![Span::raw(" ")];
-                spans.extend(file_spans(file, Modifier::empty()));
+                let comments = state.comments_on(file, comments).count();
+                spans.extend(file_spans(file, Modifier::empty(), comments));
                 Line::from(spans)
             }
         })
         .collect()
 }
 
-/// Status letter, path and line counts: one file as both views show it.
-fn file_spans(f: &ChangedFile, path_modifier: Modifier) -> Vec<Span<'static>> {
+/// Status letter, path, line counts and number of comments: one file as both
+/// views show it.
+fn file_spans(f: &ChangedFile, path_modifier: Modifier, comments: usize) -> Vec<Span<'static>> {
     let t = theme::current();
     let path_style = Style::default().fg(t.text).add_modifier(path_modifier);
     let mut spans = vec![
@@ -375,6 +451,7 @@ fn file_spans(f: &ChangedFile, path_modifier: Modifier) -> Vec<Span<'static>> {
             Style::default().fg(t.dim),
         ));
     }
+    spans.extend(comment_count(comments));
     spans
 }
 
@@ -494,18 +571,39 @@ fn screen_row(line: Line<'static>, state: RowState, width: usize) -> Line<'stati
     row
 }
 
-/// Screen rows of one diff row, wrapped to `wrap_width` columns if set.
-fn diff_row_lines(
-    row: &diff::DiffRow,
-    state: RowState,
-    wrap_width: Option<usize>,
-) -> Vec<Line<'static>> {
+/// The space diff rows are drawn in.
+#[derive(Clone, Copy)]
+struct RowSpace {
+    /// Columns between the cursor mark and the scrollbar.
+    columns: usize,
+    long_lines: LongLines,
+}
+
+/// Screen rows of one diff row.
+fn diff_row_lines(row: &diff::DiffRow, state: RowState, space: RowSpace) -> Vec<Line<'static>> {
     match row {
         diff::DiffRow::Gap { gap, bar } => vec![gap_line(gap, *bar, state)],
-        diff::DiffRow::Line { line, indent } => match wrap_width {
-            Some(w) => wrap::wrap(line, *indent, w),
-            None => vec![line.clone()],
-        },
+        diff::DiffRow::Line { line, indent } | diff::DiffRow::Code { line, indent, .. } => {
+            match space.long_lines {
+                LongLines::Wrap => wrap::wrap(line, *indent, space.columns),
+                LongLines::Cut => vec![line.clone()],
+            }
+        }
+        diff::DiffRow::Remark(placed) => comment::box_lines(placed, state, space.columns),
+    }
+}
+
+/// Number of screen rows [`diff_row_lines`] makes of `row`.
+fn diff_row_height(row: &diff::DiffRow, space: RowSpace) -> usize {
+    match row {
+        diff::DiffRow::Line { line, indent } | diff::DiffRow::Code { line, indent, .. } => {
+            match space.long_lines {
+                LongLines::Wrap => wrap::height(line, *indent, space.columns),
+                LongLines::Cut => 1,
+            }
+        }
+        diff::DiffRow::Gap { .. } => 1,
+        diff::DiffRow::Remark(_) => diff_row_lines(row, RowState::Plain, space).len(),
     }
 }
 
@@ -519,11 +617,8 @@ struct RowOffsets {
 }
 
 impl RowOffsets {
-    fn new(rows: &[diff::DiffRow], wrap_width: Option<usize>) -> Self {
-        Self::from_heights(rows.iter().map(|row| match (row, wrap_width) {
-            (diff::DiffRow::Line { line, indent }, Some(w)) => wrap::height(line, *indent, w),
-            _ => 1,
-        }))
+    fn new(rows: &[diff::DiffRow], space: RowSpace) -> Self {
+        Self::from_heights(rows.iter().map(|row| diff_row_height(row, space)))
     }
 
     fn from_heights(heights: impl Iterator<Item = usize>) -> Self {
@@ -554,16 +649,18 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
         let [title_area, content_area] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(frame.area());
 
-        let title = match app.view {
-            AppView::List => build_title(&app.branch, &app.git_state, app.watch_error.as_deref()),
-            AppView::Diff(_) => build_diff_title(&app.branch, selected_file(app)),
+        let mut title = match app.view {
+            AppView::List => build_title(app),
+            AppView::Diff(_) => build_diff_title(app),
         };
+        title.spans.extend(app.notice.as_ref().map(notice_span));
         let title_style = Style::default().bg(theme::current().title_bg);
         frame.render_widget(Paragraph::new(title).style(title_style), title_area);
 
         match &mut app.view {
             AppView::List => {
-                draw_list(frame, content_area, &app.git_state, &mut app.list_state);
+                let lines = build_list_lines(&app.git_state, &app.comments);
+                draw_list(frame, content_area, lines, &mut app.list_state);
             }
             AppView::Diff(view) => draw_diff(frame, content_area, view, app.long_lines),
         }
@@ -571,9 +668,9 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
     Ok(())
 }
 
-fn draw_list(frame: &mut Frame, area: Rect, git_state: &GitState, list_state: &mut ListState) {
+fn draw_list(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, list_state: &mut ListState) {
     let selected = list_state.selected();
-    let items: Vec<ListItem<'static>> = build_list_lines(git_state)
+    let items: Vec<ListItem<'static>> = lines
         .into_iter()
         .enumerate()
         .map(|(i, line)| {
@@ -586,14 +683,14 @@ fn draw_list(frame: &mut Frame, area: Rect, git_state: &GitState, list_state: &m
 
 fn draw_diff(frame: &mut Frame, area: Rect, view: &mut DiffView, long_lines: LongLines) {
     let width = area.width as usize;
-    let wrap_width = match long_lines {
+    let space = RowSpace {
         // Leave room for the cursor mark and the scrollbar.
-        LongLines::Wrap => Some(width.saturating_sub(2)),
-        LongLines::Cut => None,
+        columns: width.saturating_sub(2),
+        long_lines,
     };
     view.viewport_height = area.height as usize;
-    view.offsets = RowOffsets::new(&view.rows, wrap_width);
-    view.scroll_to_cursor();
+    view.offsets = RowOffsets::new(&view.rows, space);
+    view.scroll_to_cursor(space);
 
     let first = view.offsets.row_at(view.scroll);
     let skip = view.scroll - view.offsets.screen_rows(first).start;
@@ -602,8 +699,13 @@ fn draw_diff(frame: &mut Frame, area: Rect, view: &mut DiffView, long_lines: Lon
         .iter()
         .zip(first..)
         .flat_map(|(row, i)| {
-            let state = RowState::of(i, cursor);
-            diff_row_lines(row, state, wrap_width)
+            // A draft has a caret of its own.
+            let state = if row.draft().is_some() {
+                RowState::Plain
+            } else {
+                RowState::of(i, cursor)
+            };
+            diff_row_lines(row, state, space)
                 .into_iter()
                 .map(move |line| screen_row(line, state, width))
         })
@@ -621,6 +723,32 @@ fn draw_diff(frame: &mut Frame, area: Rect, view: &mut DiffView, long_lines: Lon
 }
 
 // ---------------------------------------------------------------------------
+// Terminal modes
+// ---------------------------------------------------------------------------
+
+/// Takes over the terminal. Pastes are bracketed so that a pasted line end is
+/// not taken for the Enter that saves a comment.
+fn enter_tui(out: &mut impl Write) -> io::Result<()> {
+    enable_raw_mode()?;
+    execute!(
+        out,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )
+}
+
+fn leave_tui(out: &mut impl Write) -> io::Result<()> {
+    disable_raw_mode()?;
+    execute!(
+        out,
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Editor
 // ---------------------------------------------------------------------------
 
@@ -630,12 +758,7 @@ fn open_editor(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     path: &str,
 ) -> io::Result<()> {
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    )?;
+    leave_tui(terminal.backend_mut())?;
 
     let from_env = std::env::var("EDITOR")
         .ok()
@@ -661,18 +784,18 @@ fn open_editor(
         }
     }
 
-    enable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        EnterAlternateScreen,
-        EnableMouseCapture
-    )?;
+    enter_tui(terminal.backend_mut())?;
     terminal.clear()?;
 
     Ok(())
 }
 
 const USAGE: &str = "usage: drift [--theme <name>] [--list-themes]
+       drift comments [--clear]
+
+Commands:
+  comments          print the review comments as markdown
+  comments --clear  delete all of them
 
 Options:
   --theme <name>   color theme (also $DRIFT_THEME); default: auto, which
@@ -680,9 +803,16 @@ Options:
   --list-themes    print the available themes and exit
   -h, --help       print this help and exit";
 
+/// What drift was started to do.
+enum Invocation {
+    Watch(theme::Theme),
+    PrintComments,
+    ClearComments,
+}
+
 /// Picks the theme from `--theme`, then `$DRIFT_THEME`, then the default.
 /// Exits on bad arguments or an unknown theme name.
-fn parse_args() -> theme::Theme {
+fn parse_args() -> Invocation {
     let fail = |msg: String| -> ! {
         eprintln!("drift: {msg}");
         std::process::exit(2);
@@ -701,6 +831,11 @@ fn parse_args() -> theme::Theme {
                 }
                 std::process::exit(0);
             }
+            "comments" => match args.next().as_deref() {
+                None => return Invocation::PrintComments,
+                Some("--clear") => return Invocation::ClearComments,
+                Some(other) => fail(format!("unknown argument '{other}'\n\n{USAGE}")),
+            },
             "--theme" => match args.next() {
                 Some(name) => from_arg = Some(name),
                 None => fail("--theme needs a name".into()),
@@ -715,33 +850,55 @@ fn parse_args() -> theme::Theme {
         Some(name) => (name, "--theme"),
         None => match std::env::var("DRIFT_THEME") {
             Ok(name) if !name.trim().is_empty() => (name, "DRIFT_THEME"),
-            _ => return theme::detect(),
+            _ => return Invocation::Watch(theme::detect()),
         },
     };
-    theme::by_name(&name).unwrap_or_else(|| {
+    let theme = theme::by_name(&name).unwrap_or_else(|| {
         fail(format!(
             "unknown theme '{name}' (from {source}); available: {}",
             theme::names().join(", ")
         ))
-    })
+    });
+    Invocation::Watch(theme)
+}
+
+fn print_comments(store: &comment::Store) -> io::Result<()> {
+    let comments = store.load().unwrap_or_else(|e| {
+        eprintln!("drift: can't read {}: {e}", store.path().display());
+        std::process::exit(1);
+    });
+    if comments.is_empty() {
+        eprintln!("drift: no comments");
+        return Ok(());
+    }
+    let markdown = comment::to_markdown(&comments, &fetch_git_state());
+    stdout().write_all(markdown.as_bytes())
 }
 
 fn main() -> io::Result<()> {
-    theme::init(parse_args());
+    let invocation = parse_args();
 
-    let Some(repo_root) = run_git(&["rev-parse", "--show-toplevel"]).map(|s| s.trim().to_string())
-    else {
+    let rev_parse = |what| run_git(&["rev-parse", what]).map(|s| s.trim().to_string());
+    let (Some(repo_root), Some(git_dir)) = (
+        rev_parse("--show-toplevel"),
+        rev_parse("--absolute-git-dir"),
+    ) else {
         eprintln!("drift: not a git repository");
         std::process::exit(1);
     };
-
-    let git_dir = run_git(&["rev-parse", "--absolute-git-dir"]).map(|s| s.trim().to_string());
+    let git_dir = Path::new(&git_dir);
 
     let _ = std::env::set_current_dir(&repo_root);
 
-    enable_raw_mode()?;
+    let comment_store = comment::Store::new(git_dir);
+    match invocation {
+        Invocation::Watch(theme) => theme::init(theme),
+        Invocation::PrintComments => return print_comments(&comment_store),
+        Invocation::ClearComments => return comment_store.clear(),
+    }
+
     let mut out = stdout();
-    execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
+    enter_tui(&mut out)?;
     let backend = CrosstermBackend::new(out);
     let mut terminal = Terminal::new(backend)?;
 
@@ -756,8 +913,12 @@ fn main() -> io::Result<()> {
         view: AppView::List,
         long_lines: LongLines::Wrap,
         expansions: HashMap::new(),
+        comments: Vec::new(),
+        comment_store,
+        notice: None,
         watch_error: None,
     };
+    load_comments(&mut app);
 
     // FS watcher sends on a channel; key events are polled directly in the main loop
     let (fs_tx, fs_rx) = mpsc::channel::<()>();
@@ -786,13 +947,10 @@ fn main() -> io::Result<()> {
 
     // For worktrees the gitdir lives outside the repo root (e.g. .git/worktrees/<name>
     // inside the main repo), so watch it separately to catch HEAD changes there too.
-    if let Some(ref gd) = git_dir {
-        let gd_path = Path::new(gd);
-        if !gd_path.starts_with(&repo_root)
-            && let Err(e) = watcher.watch(gd_path, RecursiveMode::Recursive)
-        {
-            app.watch_error.get_or_insert_with(|| e.to_string());
-        }
+    if !git_dir.starts_with(&repo_root)
+        && let Err(e) = watcher.watch(git_dir, RecursiveMode::Recursive)
+    {
+        app.watch_error.get_or_insert_with(|| e.to_string());
     }
 
     let mut pending_refresh = false;
@@ -821,6 +979,12 @@ fn main() -> io::Result<()> {
             let action = match event::read() {
                 Ok(Event::Key(key)) => handle_key(&mut app, key),
                 Ok(Event::Mouse(mouse)) => handle_mouse(&mut app, mouse),
+                Ok(Event::Paste(text)) => {
+                    if let Some(draft) = open_draft(&mut app) {
+                        draft.input.insert(&text);
+                    }
+                    KeyAction::None
+                }
                 Ok(Event::Resize(..)) => KeyAction::None,
                 _ => continue,
             };
@@ -843,12 +1007,7 @@ fn main() -> io::Result<()> {
         }
     }
 
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    )?;
+    leave_tui(terminal.backend_mut())?;
     terminal.show_cursor()?;
 
     Ok(())
@@ -870,8 +1029,11 @@ fn refresh_state(app: &mut App) {
     let current = selected_file(app).map(ChangedFile::id);
     let previous_row = app.list_state.selected();
 
+    let draft = open_draft(app).cloned();
+
     app.git_state = fetch_git_state();
     app.branch = fetch_branch();
+    load_comments(app);
 
     // Keep the cursor on the same file (same section if possible).
     let found = current.as_ref().and_then(|id| app.git_state.find_row(id));
@@ -882,23 +1044,31 @@ fn refresh_state(app: &mut App) {
         // diff that no longer exists.
         app.list_state
             .select(nearest_file_row(&app.git_state, previous_row.unwrap_or(0)));
-        if current.is_some() {
+        if let Some(id) = current {
             app.view = AppView::List;
+            // What was typed so far must not go with it.
+            if let Some(draft) = &draft
+                && let Some(comment) = draft.finish(id)
+                && replace_comment(app, draft.replaces.as_ref(), Some(comment))
+            {
+                app.notice = Some(Notice::Done("file is gone; comment saved".into()));
+            }
         }
     }
 
     // Refresh diff content if in diff view
-    if let Some(file) = selected_file(app).cloned()
+    let on_gap = match &app.view {
+        AppView::Diff(view) => view.gap_at_cursor(),
+        AppView::List => return,
+    };
+    rerender(app, draft);
+    // Keep the cursor on the gap it was on, if that gap still overlaps.
+    if let Some(old) = on_gap
         && let AppView::Diff(view) = &mut app.view
     {
-        let on_gap = view.gap_at_cursor();
-        view.set_rows(render_diff(&app.expansions, &file));
-        // Keep the cursor on the gap it was on, if that gap still overlaps.
-        if let Some(old) = on_gap {
-            view.follow_gap(old.bar, |now| {
-                now.start < old.lines.end && now.end > old.lines.start
-            });
-        }
+        view.follow_gap(old.bar, |now| {
+            now.start < old.lines.end && now.end > old.lines.start
+        });
     }
 }
 
@@ -913,10 +1083,17 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return KeyAction::Quit;
     }
+    app.notice = None;
+    if open_draft(app).is_some() {
+        handle_draft_key(app, key);
+        return KeyAction::None;
+    }
 
     match &mut app.view {
         AppView::List => match key.code {
             KeyCode::Char('q') => return KeyAction::Quit,
+
+            KeyCode::Char('y') => copy_comments(app),
 
             KeyCode::Up | KeyCode::Char('k') => move_cursor(app, -1),
             KeyCode::Down | KeyCode::Char('j') => move_cursor(app, 1),
@@ -962,8 +1139,15 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
                 KeyCode::Char('G') => view.cursor = last,
 
                 // Jump between collapsed regions
-                KeyCode::Char(']') => view.jump_to_gap(view.cursor + 1..view.rows.len()),
-                KeyCode::Char('[') => view.jump_to_gap((0..view.cursor).rev()),
+                KeyCode::Char(']') => view.jump_to_next(is_gap),
+                KeyCode::Char('[') => view.jump_to_previous(is_gap),
+
+                // Comments
+                KeyCode::Char('n') => view.jump_to_next(diff::DiffRow::is_remark),
+                KeyCode::Char('N') => view.jump_to_previous(diff::DiffRow::is_remark),
+                KeyCode::Char('c') => start_draft(app),
+                KeyCode::Char('d') => delete_comment_at_cursor(app),
+                KeyCode::Char('y') => copy_comments(app),
 
                 // Expand the collapsed region under the cursor
                 KeyCode::Enter | KeyCode::Char(' ') => expand_bar_at_cursor(app),
@@ -973,11 +1157,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
 
                 // Collapse everything back to git's default context
                 KeyCode::Char('x') => {
-                    if let Some(file) = selected_file(app).cloned()
-                        && let AppView::Diff(view) = &mut app.view
-                    {
-                        app.expansions.remove(&file.id());
-                        view.set_rows(render_diff(&app.expansions, &file));
+                    if let Some(id) = selected_file(app).map(ChangedFile::id) {
+                        app.expansions.remove(&id);
+                        rerender(app, None);
                     }
                 }
 
@@ -995,6 +1177,139 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
     }
 
     KeyAction::None
+}
+
+/// Keys while a comment is being written.
+fn handle_draft_key(app: &mut App, key: KeyEvent) {
+    let Some(Draft { input, .. }) = open_draft(app) else {
+        return;
+    };
+    let command = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    match key.code {
+        KeyCode::Esc => close_draft(app),
+        // Not every terminal tells Alt+Enter from Enter; Ctrl+j works in all.
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => input.insert("\n"),
+        KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => input.insert("\n"),
+        KeyCode::Enter => save_draft(app),
+        KeyCode::Backspace => input.backspace(),
+        KeyCode::Delete => input.delete(),
+        KeyCode::Left => input.left(),
+        KeyCode::Right => input.right(),
+        KeyCode::Home => input.home(),
+        KeyCode::End => input.end(),
+        KeyCode::Tab => input.insert("\t"),
+        KeyCode::Char(c) if !key.modifiers.intersects(command) => {
+            input.insert(c.encode_utf8(&mut [0; 4]));
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comments
+// ---------------------------------------------------------------------------
+
+/// Reads the comments again. If that fails, keeps those it has and says so.
+fn load_comments(app: &mut App) {
+    match app.comment_store.load() {
+        Ok(comments) => app.comments = comments,
+        Err(e) => app.notice = Some(Notice::Failed(format!("can't read comments: {e}"))),
+    }
+}
+
+/// Changes the stored comments, see [`comment::Store::replace`]. Returns whether
+/// it worked, and says so in the title bar if not.
+fn replace_comment(app: &mut App, old: Option<&Comment>, new: Option<Comment>) -> bool {
+    match app.comment_store.replace(old, new) {
+        Ok(comments) => {
+            app.comments = comments;
+            true
+        }
+        Err(e) => {
+            app.notice = Some(Notice::Failed(format!("can't save comments: {e}")));
+            false
+        }
+    }
+}
+
+/// The comment being written, if any.
+fn open_draft(app: &mut App) -> Option<&mut Draft> {
+    match &mut app.view {
+        AppView::Diff(view) => view.draft_mut(),
+        AppView::List => None,
+    }
+}
+
+/// Starts writing a comment on the line under the cursor, or editing the one
+/// that is there.
+fn start_draft(app: &mut App) {
+    let AppView::Diff(view) = &app.view else {
+        return;
+    };
+    let draft = match view.comment_at_cursor() {
+        Some(comment) => Some(Draft::edit(comment.clone())),
+        None => view.anchor_at_cursor().cloned().map(Draft::new),
+    };
+    if draft.is_some() {
+        rerender(app, draft);
+    } else {
+        app.notice = Some(Notice::Done("move to a line of code to comment".into()));
+    }
+}
+
+/// Saves the comment being written. It stays open if that fails.
+fn save_draft(app: &mut App) {
+    let Some(file) = selected_file(app).map(ChangedFile::id) else {
+        return;
+    };
+    let Some(draft) = open_draft(app).cloned() else {
+        return;
+    };
+    if replace_comment(app, draft.replaces.as_ref(), draft.finish(file)) {
+        close_draft(app);
+    }
+}
+
+fn close_draft(app: &mut App) {
+    rerender(app, None);
+    if let AppView::Diff(view) = &mut app.view {
+        view.step_back_to_line();
+    }
+}
+
+fn delete_comment_at_cursor(app: &mut App) {
+    let AppView::Diff(view) = &app.view else {
+        return;
+    };
+    let on_comment = view
+        .rows
+        .get(view.cursor)
+        .is_some_and(diff::DiffRow::is_remark);
+    let Some(comment) = view.comment_at_cursor().cloned() else {
+        return;
+    };
+    if replace_comment(app, Some(&comment), None) {
+        rerender(app, None);
+        if on_comment && let AppView::Diff(view) = &mut app.view {
+            view.step_back_to_line();
+        }
+    }
+}
+
+/// Copies all comments as markdown.
+fn copy_comments(app: &mut App) {
+    if app.comments.is_empty() {
+        app.notice = Some(Notice::Done("no comments to copy".into()));
+        return;
+    }
+    let markdown = comment::to_markdown(&app.comments, &app.git_state);
+    app.notice = Some(match clipboard::copy(&markdown) {
+        Ok(()) => Notice::Done(format!(
+            "copied {}",
+            comment::count_label(app.comments.len())
+        )),
+        Err(e) => Notice::Failed(format!("can't copy: {e}")),
+    });
 }
 
 fn selected_file(app: &App) -> Option<&ChangedFile> {
@@ -1029,9 +1344,13 @@ struct GapAtCursor {
     bar: diff::Bar,
 }
 
+fn is_gap(row: &diff::DiffRow) -> bool {
+    row.hidden_lines().is_some()
+}
+
 impl DiffView {
     fn new(rows: Vec<diff::DiffRow>) -> Self {
-        let first_gap = rows.iter().position(|r| r.hidden_lines().is_some());
+        let first_gap = rows.iter().position(is_gap);
         DiffView {
             rows,
             cursor: first_gap.unwrap_or(0),
@@ -1045,24 +1364,85 @@ impl DiffView {
         self.rows.len().saturating_sub(1)
     }
 
-    /// Replaces the rows and keeps the cursor on one; `draw` brings the viewport
-    /// back in range.
+    /// Replaces the rows and keeps the cursor on one, that of the draft if there
+    /// is one; `draw` brings the viewport back in range.
     fn set_rows(&mut self, rows: Vec<diff::DiffRow>) {
+        let draft = rows.iter().position(|row| row.draft().is_some());
         self.rows = rows;
-        self.cursor = self.cursor.min(self.last_row());
+        self.cursor = draft.unwrap_or(self.cursor.min(self.last_row()));
+    }
+
+    /// The comment being written. The cursor is always on it: `set_rows` puts it
+    /// there, and no key or click moves it away.
+    fn draft(&self) -> Option<&Draft> {
+        self.rows.get(self.cursor)?.draft()
+    }
+
+    fn draft_mut(&mut self) -> Option<&mut Draft> {
+        match self.rows.get_mut(self.cursor)? {
+            diff::DiffRow::Remark(diff::PlacedRemark {
+                remark: Remark::Draft(draft),
+                ..
+            }) => Some(draft),
+            _ => None,
+        }
+    }
+
+    /// The comment under the cursor, or else the one on the line under the
+    /// cursor. One whose line has changed only counts if the cursor is on it, so
+    /// that the line that is there now can get its own.
+    fn comment_at_cursor(&self) -> Option<&Comment> {
+        let mut rows = self.rows.get(self.cursor..)?.iter();
+        match rows.next()?.remark() {
+            Some(placed) => placed.comment(),
+            None => rows
+                .map_while(diff::DiffRow::remark)
+                .find(|placed| placed.placement.fit == diff::Fit::Same)?
+                .comment(),
+        }
+    }
+
+    /// The line of code under the cursor, as a comment on it is anchored.
+    fn anchor_at_cursor(&self) -> Option<&diff::Anchor> {
+        match self.rows.get(self.cursor)? {
+            diff::DiffRow::Code { anchor, .. } => Some(anchor),
+            _ => None,
+        }
+    }
+
+    /// After the remark under the cursor went away, moves to the line it was on.
+    fn step_back_to_line(&mut self) {
+        if !self
+            .rows
+            .get(self.cursor)
+            .is_some_and(diff::DiffRow::is_remark)
+        {
+            self.cursor = self.cursor.saturating_sub(1);
+        }
     }
 
     /// Adjusts the viewport so the cursor's row is visible, or, if it is taller
-    /// than the viewport, its start.
-    fn scroll_to_cursor(&mut self) {
-        let height = self.viewport_height.max(1);
+    /// than the viewport, its start, or the caret if it is a draft.
+    fn scroll_to_cursor(&mut self, space: RowSpace) {
         let row = self.offsets.screen_rows(self.cursor);
-        if row.start < self.scroll {
-            self.scroll = row.start;
-        } else if row.end > self.scroll + height {
-            self.scroll = (row.end - height).min(row.start);
+        let caret = self
+            .draft()
+            .map(|draft| row.start + comment::caret_row(draft, space.columns));
+        self.scroll_to(&row);
+        if let Some(caret) = caret {
+            self.scroll_to(&(caret..caret + 1));
         }
+        let height = self.viewport_height.max(1);
         self.scroll = self.scroll.min(self.offsets.total.saturating_sub(height));
+    }
+
+    fn scroll_to(&mut self, screen_rows: &Range<usize>) {
+        let height = self.viewport_height.max(1);
+        if screen_rows.start < self.scroll {
+            self.scroll = screen_rows.start;
+        } else if screen_rows.end > self.scroll + height {
+            self.scroll = (screen_rows.end - height).min(screen_rows.start);
+        }
     }
 
     /// Moves cursor and viewport together by `delta` screen rows, like a pager.
@@ -1085,13 +1465,21 @@ impl DiffView {
                 lines: gap.lines.clone(),
                 bar: *bar,
             }),
-            diff::DiffRow::Line { .. } => None,
+            _ => None,
         }
     }
 
-    /// Moves the cursor to the first of `rows` that is a gap bar, if any.
-    fn jump_to_gap(&mut self, mut rows: impl Iterator<Item = usize>) {
-        if let Some(i) = rows.find(|&i| self.rows[i].hidden_lines().is_some()) {
+    /// Moves the cursor down to the next row that matches `wanted`, if any.
+    fn jump_to_next(&mut self, wanted: impl Fn(&diff::DiffRow) -> bool) {
+        let mut below = self.cursor + 1..self.rows.len();
+        if let Some(i) = below.find(|&i| wanted(&self.rows[i])) {
+            self.cursor = i;
+        }
+    }
+
+    /// Moves the cursor up to the previous row that matches `wanted`, if any.
+    fn jump_to_previous(&mut self, wanted: impl Fn(&diff::DiffRow) -> bool) {
+        if let Some(i) = (0..self.cursor).rfind(|&i| wanted(&self.rows[i])) {
             self.cursor = i;
         }
     }
@@ -1114,25 +1502,27 @@ impl DiffView {
 }
 
 fn expand_at_cursor(app: &mut App, dir: diff::ExpandDir) {
-    let Some(file) = selected_file(app).cloned() else {
+    let Some(id) = selected_file(app).map(ChangedFile::id) else {
         return;
     };
-    let AppView::Diff(view) = &mut app.view else {
+    let AppView::Diff(view) = &app.view else {
         return;
     };
     let Some(GapAtCursor { lines, bar }) = view.gap_at_cursor() else {
         return;
     };
-    let revealed = app.expansions.entry(file.id()).or_default();
+    let revealed = app.expansions.entry(id).or_default();
     diff::expand(revealed, lines.clone(), dir);
-    view.set_rows(render_diff(&app.expansions, &file));
-    // Follow what's left of the same gap; otherwise stay put (now on revealed lines).
-    view.follow_gap(bar, |now| now.start >= lines.start && now.end <= lines.end);
+    rerender(app, None);
+    if let AppView::Diff(view) = &mut app.view {
+        // Follow what's left of the same gap; otherwise stay put (now on revealed lines).
+        view.follow_gap(bar, |now| now.start >= lines.start && now.end <= lines.end);
+    }
 }
 
 fn open_diff(app: &mut App) {
     if let Some(file) = selected_file(app) {
-        app.view = AppView::Diff(DiffView::new(render_diff(&app.expansions, file)));
+        app.view = AppView::Diff(DiffView::new(render_diff(app, file, None)));
     }
 }
 
@@ -1149,6 +1539,10 @@ fn expand_bar_at_cursor(app: &mut App) {
 const WHEEL_STEP: isize = 3;
 
 fn handle_mouse(app: &mut App, mouse: MouseEvent) -> KeyAction {
+    // The cursor stays on a comment while it is being written.
+    if open_draft(app).is_some() {
+        return KeyAction::None;
+    }
     // Row 0 is the title bar; content starts at row 1.
     let content_row = (mouse.row as usize).checked_sub(1);
     match &mut app.view {
@@ -1227,6 +1621,31 @@ mod tests {
         // Fully staged since: falls back to the other section.
         assert_eq!(state.find_row(&id("b.rs", Section::Staged)), Some(3));
         assert_eq!(state.find_row(&id("gone.rs", Section::Unstaged)), None);
+    }
+
+    #[test]
+    fn comments_show_in_one_section() {
+        let comment = |section| Comment {
+            file: id("a.rs", section),
+            anchor: diff::Anchor {
+                at: diff::LineAt::New(1),
+                text: String::new(),
+                landmark: None,
+            },
+            text: "why?".into(),
+        };
+        let counts = |files: Vec<ChangedFile>, comments: &[Comment]| -> Vec<usize> {
+            let state = GitState { files };
+            let count = |f| state.comments_on(f, comments).count();
+            state.files.iter().map(count).collect()
+        };
+        let comments = [comment(Section::Unstaged)];
+        // Partially staged: only in the section it was written in.
+        let both = vec![file("a.rs", Change::Staged), file("a.rs", Change::Unstaged)];
+        assert_eq!(counts(both, &comments), vec![0, 1]);
+        // Fully staged since: moves along.
+        let staged = vec![file("a.rs", Change::Staged), file("b.rs", Change::Staged)];
+        assert_eq!(counts(staged, &comments), vec![1, 0]);
     }
 
     #[test]
