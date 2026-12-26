@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::diff::{self, Anchor, LineAt, PlacedRemark, Placement};
-use crate::excerpt::Fit;
+use crate::snippet::Fit;
 use crate::wrap::{prose_width, wrap_words};
 use crate::{ChangedFile, FileId, GitState, RowState, Section, theme};
 
@@ -24,14 +24,26 @@ use crate::{ChangedFile, FileId, GitState, RowState, Section, theme};
 pub struct Comment {
     /// The file's entry in the list, kept up to date by [`follow_files`].
     pub file: FileId,
+    /// The entry it was first written on.
+    pub written_on: FileId,
     pub anchor: Anchor,
     pub text: String,
+}
+
+impl Comment {
+    /// Whether this is `other`, which may have moved to another entry since.
+    pub fn is(&self, other: &Comment) -> bool {
+        self.written_on == other.written_on
+            && self.anchor == other.anchor
+            && self.text == other.text
+    }
 }
 
 /// A comment being written.
 #[derive(Debug, Clone)]
 pub struct Draft {
     pub file: FileId,
+    pub written_on: FileId,
     pub anchor: Anchor,
     /// The comment being edited; `None` for a new one.
     pub replaces: Option<Comment>,
@@ -41,6 +53,7 @@ pub struct Draft {
 impl Draft {
     pub fn new(file: FileId, anchor: Anchor) -> Self {
         Draft {
+            written_on: file.clone(),
             file,
             anchor,
             replaces: None,
@@ -51,17 +64,10 @@ impl Draft {
     pub fn edit(comment: Comment) -> Self {
         Draft {
             file: comment.file.clone(),
+            written_on: comment.written_on.clone(),
             anchor: comment.anchor.clone(),
             input: Input::new(comment.text.clone()),
             replaces: Some(comment),
-        }
-    }
-
-    /// Goes along when the file it is on got another entry in the list.
-    pub fn move_to(&mut self, file: &FileId) {
-        self.file = file.clone();
-        if let Some(comment) = &mut self.replaces {
-            comment.file = file.clone();
         }
     }
 
@@ -70,6 +76,7 @@ impl Draft {
         let text = self.input.text.trim();
         (!text.is_empty()).then(|| Comment {
             file: self.file.clone(),
+            written_on: self.written_on.clone(),
             anchor: self.anchor.clone(),
             text: text.to_string(),
         })
@@ -80,7 +87,7 @@ impl Draft {
 #[derive(Debug, Clone)]
 pub enum Remark {
     Comment(Comment),
-    Draft(Draft),
+    Draft(Box<Draft>),
 }
 
 impl Remark {
@@ -407,7 +414,7 @@ impl Store {
     /// removes one if there is no `new`. Returns all comments there are then.
     pub fn replace(&self, old: Option<&Comment>, new: Option<Comment>) -> io::Result<Vec<Comment>> {
         let mut comments = self.load()?;
-        match old.and_then(|old| comments.iter().position(|c| c == old)) {
+        match old.and_then(|old| comments.iter().position(|c| c.is(old))) {
             Some(i) => {
                 comments.splice(i..=i, new);
             }
@@ -440,6 +447,33 @@ pub enum Followed {
     Unchanged,
 }
 
+/// The entry of a comment's file in the list, if it has one. A file that is no
+/// longer where it was moved to, as when a rename was undone, may be back where
+/// the comment was `written_on`.
+pub fn entry_of<'a>(
+    file: &FileId,
+    written_on: &FileId,
+    state: &'a GitState,
+) -> Option<&'a ChangedFile> {
+    state
+        .shown_file(file)
+        .or_else(|| state.shown_file(written_on))
+}
+
+/// The entry `comment` belongs to now.
+fn current_entry<'a>(comment: &Comment, state: &'a GitState) -> Option<&'a ChangedFile> {
+    let file = entry_of(&comment.file, &comment.written_on, state)?;
+    // Only the part of a file that removes a line has that line.
+    if let LineAt::Removed { .. } = comment.anchor.at
+        && let Some(other) = state.other_part(file)
+        && !diff::has_line(file, &comment.anchor)
+        && diff::has_line(other, &comment.anchor)
+    {
+        return Some(other);
+    }
+    Some(file)
+}
+
 /// Moves comments along with files that got another entry in the list: when they
 /// are staged, unstaged or renamed. Those on files that left it stay as they are.
 ///
@@ -448,7 +482,7 @@ pub enum Followed {
 pub fn follow_files(comments: &mut [Comment], state: &GitState) -> Followed {
     let mut followed = Followed::Unchanged;
     for comment in comments {
-        if let Some(file) = state.shown_file(&comment.file).map(ChangedFile::id)
+        if let Some(file) = current_entry(comment, state).map(ChangedFile::id)
             && file != comment.file
         {
             comment.file = file;
@@ -484,48 +518,61 @@ pub fn to_markdown(comments: &[Comment], state: &GitState) -> String {
             continue;
         }
         let places = diff::place_all(file, here.iter().map(|c| &c.anchor));
-        entries.extend(file_entries(here, places, file.section()));
+        entries.extend(file_entries(here, places, file));
     }
     for comment in comments {
         if state.shown_file(&comment.file).is_none() {
             let gone = "no longer in the diff".to_string();
-            entries.push(entry(comment, comment.anchor.at, &[gone]));
+            entries.push(entry(comment, comment.anchor.at.new_line(), &[gone]));
         }
     }
     entries.join("\n")
 }
 
 /// The entries of one file's comments, in the order of its diff.
-fn file_entries(comments: Vec<&Comment>, places: Vec<Placement>, section: Section) -> Vec<String> {
+fn file_entries(
+    comments: Vec<&Comment>,
+    places: Vec<Placement>,
+    file: &ChangedFile,
+) -> Vec<String> {
     let mut in_order: Vec<_> = comments.into_iter().zip(places).collect();
     in_order.sort_by(|(_, a), (_, b)| a.at.cmp_in_diff(b.at));
     in_order
         .into_iter()
-        .map(|(comment, place)| entry(comment, place.at, &notes(place, section)))
+        .map(|(comment, place)| placed_entry(comment, place, file))
         .collect()
 }
 
-/// What a reader must know about a line besides its number.
-fn notes(place: Placement, section: Section) -> Vec<String> {
+/// The entry of a comment in `file`'s diff, with what a reader must know about
+/// its line besides the number.
+fn placed_entry(comment: &Comment, place: Placement, file: &ChangedFile) -> String {
     let mut notes = Vec::new();
-    if section == Section::Staged {
+    if file.section() == Section::Staged {
         notes.push("staged".to_string());
     }
-    if let LineAt::Removed { old, .. } = place.at {
-        notes.push(format!("removed from above this line, was line {old}"));
-    }
+    let number = match place.at {
+        LineAt::Removed { old, .. } if file.is_deleted() => {
+            notes.push("the file is deleted".to_string());
+            old
+        }
+        LineAt::Removed { old, above } => {
+            notes.push(format!("removed from above this line, was line {old}"));
+            above
+        }
+        LineAt::New(number) => number,
+    };
     if place.fit == Fit::Changed {
         notes.push("line changed since the comment".to_string());
     }
-    notes
+    entry(comment, number, &notes)
 }
 
-fn entry(comment: &Comment, at: LineAt, notes: &[String]) -> String {
-    let mut out = format!("## {}:{}", comment.file.path, at.new_line());
+fn entry(comment: &Comment, line: usize, notes: &[String]) -> String {
+    let mut out = format!("## {}:{line}", comment.file.path);
     if !notes.is_empty() {
         let _ = write!(out, " ({})", notes.join(", "));
     }
-    let code = &comment.anchor.text;
+    let code = comment.anchor.snippet.line();
     let fence = fence_for(code);
     let _ = write!(out, "\n\n{fence}\n{code}\n{fence}\n\n{}\n", comment.text);
     out
@@ -540,19 +587,28 @@ fn fence_for(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::excerpt::Excerpt;
+    use crate::snippet::Snippet;
+    use crate::testing::TempDir;
     use crate::{Change, Edit, EditKind, LineCounts};
 
+    fn id(path: &str, section: Section) -> FileId {
+        FileId {
+            path: path.into(),
+            section,
+        }
+    }
+
     fn comment(text: &str) -> Comment {
+        comment_on("let x = 1;", text)
+    }
+
+    fn comment_on(code: &str, text: &str) -> Comment {
         Comment {
-            file: FileId {
-                path: "a.rs".into(),
-                section: Section::Unstaged,
-            },
+            file: id("a.rs", Section::Unstaged),
+            written_on: id("a.rs", Section::Unstaged),
             anchor: Anchor {
                 at: LineAt::New(3),
-                text: "let x = 1;".into(),
-                excerpt: Excerpt::around(1, &["let x = 1;"]),
+                snippet: Snippet::of(1, &[code]),
             },
             text: text.into(),
         }
@@ -611,24 +667,20 @@ mod tests {
         draft.input.insert("one two three\n");
         // 12 columns of text: "one two " / "three" / "".
         assert_eq!(caret_row(&draft, 20), 3);
-        assert_eq!(boxed(Remark::Draft(draft), 20).len(), 5);
+        assert_eq!(boxed(Remark::Draft(Box::new(draft)), 20).len(), 5);
     }
 
     #[test]
     fn draft_becomes_a_comment() {
         let old = comment("old");
-        let staged = FileId {
-            path: "a.rs".into(),
-            section: Section::Staged,
-        };
+        let staged = id("a.rs", Section::Staged);
         let mut draft = Draft::edit(old.clone());
         draft.input.insert(" and new \n");
-        assert_eq!(draft.finish().unwrap().text, "old and new");
-        assert_eq!(draft.finish().unwrap().file, old.file);
-        // Staged while it was open: the comment it replaces moved along too.
-        draft.move_to(&staged);
-        assert_eq!(draft.finish().unwrap().file, staged);
-        assert_eq!(draft.replaces.unwrap().file, staged);
+        // Staged while it was open.
+        draft.file = staged.clone();
+        let new = draft.finish().unwrap();
+        assert_eq!(new.text, "old and new");
+        assert_eq!((new.file, new.written_on), (staged, old.file.clone()));
 
         let mut empty = Draft::new(old.file, old.anchor);
         empty.input.insert("  \n");
@@ -637,25 +689,27 @@ mod tests {
 
     #[test]
     fn store_adds_replaces_and_removes() {
-        let dir = std::env::temp_dir().join(format!("drift-test-{}", std::process::id()));
-        let store = Store::new(&dir);
+        let dir = TempDir::new("store");
+        let store = Store::new(dir.path());
         assert_eq!(store.load().unwrap(), vec![]);
         let (a, b, c) = (comment("a"), comment("b"), comment("c"));
         store.replace(None, Some(a.clone())).unwrap();
         store.replace(None, Some(b.clone())).unwrap();
-        store.replace(Some(&a), Some(c.clone())).unwrap();
+        // Another drift saw the file being staged before this one did.
+        let mut moved = a;
+        moved.file = id("a.rs", Section::Staged);
+        store.replace(Some(&moved), Some(c.clone())).unwrap();
         assert_eq!(store.load().unwrap(), vec![c.clone(), b.clone()]);
         store.replace(Some(&c), None).unwrap();
         assert_eq!(store.load().unwrap(), vec![b]);
 
         // An unreadable file is reported and left alone, until cleared.
         fs::write(store.path(), "not json").unwrap();
-        assert!(store.replace(None, Some(a)).is_err());
+        assert!(store.replace(None, Some(c)).is_err());
         assert_eq!(fs::read_to_string(store.path()).unwrap(), "not json");
         store.clear().unwrap();
         store.clear().unwrap();
         assert_eq!(store.load().unwrap(), vec![]);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -669,17 +723,21 @@ mod tests {
 
     #[test]
     fn markdown_entry_quotes_the_code() {
-        let mut c = comment("why?");
-        c.anchor.text = "/// ```".into();
-        let place = Placement {
+        let c = comment_on("/// ```", "why?");
+        let removed = Placement {
             at: LineAt::Removed { old: 9, above: 7 },
             fit: Fit::Same,
         };
+        let staged = changed_file("a.rs", EditKind::Modified, Change::Staged);
         assert_eq!(
-            entry(&c, place.at, &notes(place, Section::Staged)),
+            placed_entry(&c, removed, &staged),
             "## a.rs:7 (staged, removed from above this line, was line 9)\n\n\
              ````\n/// ```\n````\n\nwhy?\n"
         );
+        // A deleted file has no line 7 to look at.
+        let deleted = changed_file("a.rs", EditKind::Deleted, Change::Unstaged);
+        let text = placed_entry(&c, removed, &deleted);
+        assert!(text.starts_with("## a.rs:9 (the file is deleted)\n"));
     }
 
     #[test]
@@ -698,7 +756,8 @@ mod tests {
             removed(2),
             place(LineAt::New(1)),
         ];
-        let entries = file_entries(comments.iter().collect(), places, Section::Unstaged);
+        let file = changed_file("a.rs", EditKind::Modified, Change::Unstaged);
+        let entries = file_entries(comments.iter().collect(), places, &file);
         let texts: Vec<&str> = entries.iter().filter_map(|e| e.lines().last()).collect();
         let expected = ["removed 2", "removed 30", "first line", "second line"];
         assert_eq!(texts, expected);
@@ -715,41 +774,29 @@ mod tests {
     #[test]
     fn comments_follow_their_file() {
         use EditKind::Modified;
+        use Followed::{Moved, Unchanged};
+        use Section::{Staged, Unstaged};
         let mut comments = [comment("c")];
-        let mut follow = |files| {
-            let followed = follow_files(&mut comments, &GitState { files });
-            (followed, comments[0].file.clone())
-        };
-        let id = |path: &str, section| FileId {
-            path: path.into(),
-            section,
-        };
         let unstaged = || changed_file("a.rs", Modified, Change::Unstaged);
         let staged = || changed_file("a.rs", Modified, Change::Staged);
-        let renamed = |change| {
+        let renamed = || {
             let from = "a.rs".into();
-            changed_file("b.rs", EditKind::Renamed { from }, change)
+            changed_file("b.rs", EditKind::Renamed { from }, Change::Staged)
+        };
+        let mut check = |files, followed, path, section| {
+            assert_eq!(follow_files(&mut comments, &GitState { files }), followed);
+            assert_eq!(comments[0].file, id(path, section));
         };
         // Partially staged: stays with the part it is about.
-        let here = id("a.rs", Section::Unstaged);
-        assert_eq!(
-            follow(vec![staged(), unstaged()]),
-            (Followed::Unchanged, here)
-        );
+        check(vec![staged(), unstaged()], Unchanged, "a.rs", Unstaged);
         // Then all of it is staged, and edited again.
-        let here = id("a.rs", Section::Staged);
-        assert_eq!(follow(vec![staged()]), (Followed::Moved, here.clone()));
-        assert_eq!(
-            follow(vec![staged(), unstaged()]),
-            (Followed::Unchanged, here.clone())
-        );
-        // Gone, then back under another name.
-        assert_eq!(follow(vec![]), (Followed::Unchanged, here));
-        let here = id("b.rs", Section::Staged);
-        assert_eq!(
-            follow(vec![renamed(Change::Staged)]),
-            (Followed::Moved, here)
-        );
+        check(vec![staged()], Moved, "a.rs", Staged);
+        check(vec![staged(), unstaged()], Unchanged, "a.rs", Staged);
+        // Gone, then back under another name, then that is undone.
+        check(vec![], Unchanged, "a.rs", Staged);
+        check(vec![renamed()], Moved, "b.rs", Staged);
+        check(vec![], Unchanged, "b.rs", Staged);
+        check(vec![unstaged()], Moved, "a.rs", Unstaged);
     }
 
     #[test]

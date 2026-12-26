@@ -30,7 +30,7 @@ drift comments          # print all comments, each with its file, line and code
 drift comments --clear  # delete all comments
 ```
 
-A comment follows its line when the code around it moves, and its file when that is staged, unstaged or renamed with `git mv`. drift finds the line by the code around it. If the line was edited or removed, or can't be told from others like it, the comment stays near its old place and is marked `line changed since`, so check those before you act on them.
+A comment follows its line when the code around it moves, and its file when that is staged, unstaged or renamed with `git mv`. drift finds the line by its text and, if the file has more lines like it, by just as much of the code around it as tells them apart. If any of that was edited, or is no longer in one place only, the comment stays near its old place and is marked `line changed since`. It then may still be right, but check it before you act on it.
 
 A comment on a staged change stays with the staged change, also when the file is edited again. Comments on files that no longer have changes, for example because they were committed, are not shown in a diff. The title bar of the list view still counts them, and `y` and `drift comments` include them, until you clear them. If a file's changes go away while you are writing a comment on it, the comment stays open until you save or cancel it.
 

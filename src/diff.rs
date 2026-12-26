@@ -26,7 +26,7 @@ use syntect::highlighting::{FontStyle, Theme, ThemeSet};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 
 use crate::comment::{Comment, Draft, Remark};
-use crate::excerpt::{Excerpt, Fit};
+use crate::snippet::{Fit, Snippet};
 use crate::theme::{self, ChangeBackgrounds};
 use crate::{ChangedFile, Section, run_git};
 
@@ -97,10 +97,9 @@ impl LineAt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Anchor {
     pub at: LineAt,
-    /// The code, without its diff prefix.
-    pub text: String,
-    /// The code around it, in the old file if the line was removed.
-    pub excerpt: Excerpt,
+    /// The line without its diff prefix, and the code around it, in the old file
+    /// if the line was removed.
+    pub snippet: Snippet,
 }
 
 /// A line of code in the diff.
@@ -400,15 +399,14 @@ impl<'a> Sides<'a> {
         let is_there = file.get(number.checked_sub(1)?) == Some(&code.text.as_str());
         is_there.then(|| Anchor {
             at: code.at,
-            text: code.text.clone(),
-            excerpt: Excerpt::around(number, &file),
+            snippet: Snippet::of(number, &file),
         })
     }
 
     /// Finds the line `anchor` is about, or failing that its place.
     fn place(&self, anchor: &Anchor) -> Placement {
         let file = self.file(anchor.at);
-        let found = anchor.excerpt.find(number_in_file(anchor.at), &texts(file));
+        let found = anchor.snippet.find(number_in_file(anchor.at), &texts(file));
         // The file has no such line only if it is empty.
         let at = file.get(found.number - 1).map_or(LineAt::New(1), |l| l.at);
         match (found.fit, anchor.at, at) {
@@ -436,11 +434,29 @@ fn texts<'a>(file: &[CodeLine<&'a str>]) -> Vec<&'a str> {
     file.iter().map(|line| line.text).collect()
 }
 
+/// A file's diff, and the whole of its new side to fill the gaps with.
+struct FileChanges {
+    diff: FileDiff,
+    new_side: Vec<String>,
+}
+
+impl FileChanges {
+    fn read(file: &ChangedFile) -> Self {
+        FileChanges {
+            diff: parse_diff(&git_diff(file)),
+            new_side: new_side_content(file),
+        }
+    }
+
+    fn sides(&self) -> Sides<'_> {
+        Sides::new(&self.diff.hunks, &self.new_side)
+    }
+}
+
 /// What a comment on `code` in the file's diff is anchored by. `None` if the
 /// file has changed and no longer has that line there.
 pub fn anchor(file: &ChangedFile, code: &CodeLine) -> Option<Anchor> {
-    let hunks = parse_diff(&git_diff(file)).hunks;
-    Sides::new(&hunks, &new_side_content(file)).anchor(code)
+    FileChanges::read(file).sides().anchor(code)
 }
 
 /// Where each anchor's line is in the file's diff now, in the order given.
@@ -448,10 +464,14 @@ pub fn place_all<'a>(
     file: &ChangedFile,
     anchors: impl Iterator<Item = &'a Anchor>,
 ) -> Vec<Placement> {
-    let hunks = parse_diff(&git_diff(file)).hunks;
-    let content = new_side_content(file);
-    let sides = Sides::new(&hunks, &content);
+    let changes = FileChanges::read(file);
+    let sides = changes.sides();
     anchors.map(|a| sides.place(a)).collect()
+}
+
+/// Whether the file's diff still has the line `anchor` is about.
+pub fn has_line(file: &ChangedFile, anchor: &Anchor) -> bool {
+    FileChanges::read(file).sides().place(anchor).fit == Fit::Same
 }
 
 /// Puts each remark under its line, after those already there. One whose line
@@ -518,7 +538,8 @@ enum Block {
     Gap(Gap),
 }
 
-/// The unchanged `lines` between two hunks: the revealed ones, and gaps for the rest.
+/// The unchanged `lines` between two hunks: the revealed ones, and gaps for the
+/// rest. The last gap gets the `context` of the hunk below.
 fn unchanged_items<'a>(
     lines: Range<usize>,
     new_side: &'a [String],
@@ -537,9 +558,16 @@ fn unchanged_items<'a>(
         } else {
             items.push(Item::Hidden(Gap {
                 lines: number..number + 1,
-                context: context.to_string(),
+                context: String::new(),
             }));
         }
+    }
+    let gaps = items.iter_mut().filter_map(|item| match item {
+        Item::Hidden(gap) => Some(gap),
+        Item::Shown(_) => None,
+    });
+    if let Some(last) = gaps.last() {
+        last.context = context.to_string();
     }
     items
 }
@@ -945,10 +973,8 @@ pub fn render(
     revealed: &BTreeSet<usize>,
     remarks: Vec<Remark>,
 ) -> Vec<DiffRow> {
-    let raw = git_diff(file);
-    let FileDiff { header, hunks } = parse_diff(&raw);
-    let content = new_side_content(file);
-    let sides = Sides::new(&hunks, &content);
+    let changes = FileChanges::read(file);
+    let sides = changes.sides();
     let remarks: Vec<PlacedRemark> = remarks
         .into_iter()
         .map(|remark| PlacedRemark {
@@ -957,19 +983,14 @@ pub fn render(
         })
         .collect();
 
-    let mut rows = if hunks.is_empty() {
-        // Nothing to expand (binary, mode change, empty): show it as-is.
-        raw.lines().map(header_row).collect()
-    } else {
-        let mut revealed = revealed.clone();
-        revealed.extend(remarks.iter().filter_map(|r| match r.placement.at {
-            LineAt::New(line) => Some(line),
-            LineAt::Removed { .. } => None,
-        }));
-        let mut rows: Vec<DiffRow> = header.iter().map(|l| header_row(l)).collect();
-        rows.extend(code_rows(file, &hunks, &content, &revealed));
-        rows
-    };
+    let mut revealed = revealed.clone();
+    revealed.extend(remarks.iter().filter_map(|r| match r.placement.at {
+        LineAt::New(line) => Some(line),
+        LineAt::Removed { .. } => None,
+    }));
+    // All there is for a binary file or a mode change is the header.
+    let mut rows: Vec<DiffRow> = changes.diff.header.iter().map(|l| header_row(l)).collect();
+    rows.extend(code_rows(file, &changes, &revealed));
     insert_remarks(&mut rows, remarks);
     rows
 }
@@ -977,11 +998,10 @@ pub fn render(
 /// The rows under the diff's header: code, and bars for what is hidden.
 fn code_rows(
     file: &ChangedFile,
-    hunks: &[Hunk],
-    content: &[String],
+    changes: &FileChanges,
     revealed: &BTreeSet<usize>,
 ) -> Vec<DiffRow> {
-    let blocks = layout(hunks, content, revealed);
+    let blocks = layout(&changes.diff.hunks, &changes.new_side, revealed);
     let width = number_width(&blocks);
     let syntax = syntax_for(&file.path);
     // Gutter: number, " │", then the one-column prefix.
@@ -1006,7 +1026,7 @@ fn code_rows(
                         None => DiffRow::Line { line, indent },
                     }),
             ),
-            Block::Gap(gap) => rows.extend(gap_rows(gap, content.len())),
+            Block::Gap(gap) => rows.extend(gap_rows(gap, changes.new_side.len())),
         }
     }
     rows
@@ -1122,6 +1142,21 @@ mod tests {
         let segs = segments(&blocks);
         assert_eq!(span(segs[0]), 8..33);
         assert_eq!(segs[0].lines.last().unwrap().text, " line 30");
+    }
+
+    #[test]
+    fn only_the_gap_next_to_a_hunk_has_its_context() {
+        let shown = BTreeSet::from([20]);
+        let content = content(100);
+        let items = unchanged_items(14..37, &content, &shown, "fn f()");
+        let contexts: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Hidden(gap) => Some(gap.context.as_str()),
+                Item::Shown(_) => None,
+            })
+            .collect();
+        assert_eq!(contexts, vec!["", "fn f()"]);
     }
 
     #[test]
