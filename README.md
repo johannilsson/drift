@@ -21,7 +21,7 @@ drift
 
 Comment on lines of a diff before you push it, then hand the comments to an AI coding tool, or work through them yourself.
 
-Press `c` on a line of code in the diff view to write a comment on it. `Enter` saves it, `Alt+Enter` or `Ctrl+j` starts a new line, and `Esc` or `Ctrl+c` cancels. The comment then shows under its line. Press `c` again to edit it, or `d` to delete it.
+Press `c` on a line of code in the diff view to write a comment on it. `Enter` saves it, `Alt+Enter` or `Ctrl+j` starts a new line, and `Esc` or `Ctrl+c` cancels. The comment then shows under its line. Press `c` again to edit it, or `d` to delete it. Saving it without any text deletes it too.
 
 To hand the comments over, press `y` to copy them all as markdown, or let the tool read them itself:
 

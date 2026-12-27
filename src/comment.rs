@@ -6,6 +6,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -20,54 +21,86 @@ use crate::snippet::Fit;
 use crate::wrap::{prose_width, wrap_words};
 use crate::{ChangedFile, FileId, GitState, RowState, Section, theme};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Comment {
-    /// The file's entry in the list, kept up to date by [`follow_files`].
-    pub file: FileId,
-    /// The entry it was first written on.
-    pub written_on: FileId,
-    pub anchor: Anchor,
-    pub text: String,
+/// Tells comments apart, also those with the same text on the same line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentId(u64);
+
+impl CommentId {
+    fn random() -> Self {
+        CommentId(RandomState::new().hash_one(()))
+    }
 }
 
-impl Comment {
-    /// Whether this is `other`, which may have moved to another entry since.
-    pub fn is(&self, other: &Comment) -> bool {
-        self.written_on == other.written_on
-            && self.anchor == other.anchor
-            && self.text == other.text
+/// What a comment is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subject {
+    /// The file's entry in the list, kept up to date by [`follow_files`].
+    pub file: FileId,
+    /// The file's path in the last commit, which is another one if it was
+    /// renamed since. Kept up to date likewise.
+    committed_as: String,
+    pub anchor: Anchor,
+}
+
+impl Subject {
+    pub fn new(file: &ChangedFile, anchor: Anchor, state: &GitState) -> Self {
+        Subject {
+            file: file.id(),
+            committed_as: state.committed_path(&file.path).to_string(),
+            anchor,
+        }
     }
+
+    pub fn move_to(&mut self, file: &ChangedFile, state: &GitState) {
+        self.file = file.id();
+        self.committed_as = state.committed_path(&file.path).to_string();
+    }
+
+    /// The file's entry in the list now, if it has one.
+    pub fn entry<'a>(&self, state: &'a GitState) -> Option<&'a ChangedFile> {
+        state.shown_file(&self.file).or_else(|| {
+            // Renamed back, or to yet another name: git knows either only by the
+            // committed one. If the file is still there, it just has no changes.
+            let is_gone = fs::symlink_metadata(&self.file.path).is_err();
+            let committed = FileId {
+                path: self.committed_as.clone(),
+                section: self.file.section,
+            };
+            is_gone.then(|| state.shown_file(&committed)).flatten()
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: CommentId,
+    pub subject: Subject,
+    pub text: String,
 }
 
 /// A comment being written.
 #[derive(Debug, Clone)]
 pub struct Draft {
-    pub file: FileId,
-    pub written_on: FileId,
-    pub anchor: Anchor,
-    /// The comment being edited; `None` for a new one.
-    pub replaces: Option<Comment>,
+    /// That of the comment being edited, or a new one.
+    pub id: CommentId,
+    pub subject: Subject,
     pub input: Input,
 }
 
 impl Draft {
-    pub fn new(file: FileId, anchor: Anchor) -> Self {
+    pub fn new(subject: Subject) -> Self {
         Draft {
-            written_on: file.clone(),
-            file,
-            anchor,
-            replaces: None,
+            id: CommentId::random(),
+            subject,
             input: Input::default(),
         }
     }
 
-    pub fn edit(comment: Comment) -> Self {
+    pub fn edit(comment: &Comment) -> Self {
         Draft {
-            file: comment.file.clone(),
-            written_on: comment.written_on.clone(),
-            anchor: comment.anchor.clone(),
+            id: comment.id,
+            subject: comment.subject.clone(),
             input: Input::new(comment.text.clone()),
-            replaces: Some(comment),
         }
     }
 
@@ -75,9 +108,8 @@ impl Draft {
     pub fn finish(&self) -> Option<Comment> {
         let text = self.input.text.trim();
         (!text.is_empty()).then(|| Comment {
-            file: self.file.clone(),
-            written_on: self.written_on.clone(),
-            anchor: self.anchor.clone(),
+            id: self.id,
+            subject: self.subject.clone(),
             text: text.to_string(),
         })
     }
@@ -93,8 +125,8 @@ pub enum Remark {
 impl Remark {
     pub fn anchor(&self) -> &Anchor {
         match self {
-            Remark::Comment(comment) => &comment.anchor,
-            Remark::Draft(draft) => &draft.anchor,
+            Remark::Comment(comment) => &comment.subject.anchor,
+            Remark::Draft(draft) => &draft.subject.anchor,
         }
     }
 }
@@ -410,16 +442,22 @@ impl Store {
         }
     }
 
-    /// Puts `new` in the place of `old`: adds a comment if there is no `old`,
-    /// removes one if there is no `new`. Returns all comments there are then.
-    pub fn replace(&self, old: Option<&Comment>, new: Option<Comment>) -> io::Result<Vec<Comment>> {
+    /// Adds a comment, or puts it in the place of the one with its id. Returns
+    /// all comments there are then.
+    pub fn put(&self, comment: Comment) -> io::Result<Vec<Comment>> {
         let mut comments = self.load()?;
-        match old.and_then(|old| comments.iter().position(|c| c.is(old))) {
-            Some(i) => {
-                comments.splice(i..=i, new);
-            }
-            None => comments.extend(new),
+        match comments.iter_mut().find(|c| c.id == comment.id) {
+            Some(old) => *old = comment,
+            None => comments.push(comment),
         }
+        self.save(&comments)?;
+        Ok(comments)
+    }
+
+    /// Removes a comment, if it is still there. Returns those that are left.
+    pub fn remove(&self, id: CommentId) -> io::Result<Vec<Comment>> {
+        let mut comments = self.load()?;
+        comments.retain(|c| c.id != id);
         self.save(&comments)?;
         Ok(comments)
     }
@@ -447,54 +485,71 @@ pub enum Followed {
     Unchanged,
 }
 
-/// The entry of a comment's file in the list, if it has one. A file that is no
-/// longer where it was moved to, as when a rename was undone, may be back where
-/// the comment was `written_on`.
-pub fn entry_of<'a>(
-    file: &FileId,
-    written_on: &FileId,
-    state: &'a GitState,
-) -> Option<&'a ChangedFile> {
-    state
-        .shown_file(file)
-        .or_else(|| state.shown_file(written_on))
-}
-
-/// The entry `comment` belongs to now.
-fn current_entry<'a>(comment: &Comment, state: &'a GitState) -> Option<&'a ChangedFile> {
-    let file = entry_of(&comment.file, &comment.written_on, state)?;
-    // Only the part of a file that removes a line has that line.
-    if let LineAt::Removed { .. } = comment.anchor.at
-        && let Some(other) = state.other_part(file)
-        && !diff::has_line(file, &comment.anchor)
-        && diff::has_line(other, &comment.anchor)
-    {
-        return Some(other);
-    }
-    Some(file)
-}
-
 /// Moves comments along with files that got another entry in the list: when they
 /// are staged, unstaged or renamed. Those on files that left it stay as they are.
 ///
 /// A comment stays with the part of a file it is about: once it is on the staged
 /// part, new unstaged changes don't take it along.
 pub fn follow_files(comments: &mut [Comment], state: &GitState) -> Followed {
-    let mut followed = Followed::Unchanged;
-    for comment in comments {
-        if let Some(file) = current_entry(comment, state).map(ChangedFile::id)
-            && file != comment.file
-        {
-            comment.file = file;
-            followed = Followed::Moved;
+    let before = comments.to_vec();
+    for Comment { subject, .. } in &mut *comments {
+        if let Some(file) = subject.entry(state) {
+            subject.move_to(file, state);
         }
     }
-    followed
+    for file in &state.files {
+        if let Some(other) = state.other_part(file) {
+            follow_lines(comments, file, other, state);
+        }
+    }
+    if comments == before {
+        Followed::Unchanged
+    } else {
+        Followed::Moved
+    }
+}
+
+/// Moves comments whose line went from one part of a partially staged file,
+/// `file`, to the `other`.
+fn follow_lines(
+    comments: &mut [Comment],
+    file: &ChangedFile,
+    other: &ChangedFile,
+    state: &GitState,
+) {
+    let has_moved = |subject: &Subject| match subject.anchor.at {
+        // Only the part that removes a line has it.
+        LineAt::Removed { .. } => true,
+        // Unstaged. The other way around, the line was edited since it was
+        // staged, and the comment is about the line that is gone.
+        LineAt::New(_) => file.section() == Section::Staged,
+    };
+    let mut lost: Vec<&mut Subject> = comments
+        .iter_mut()
+        .map(|comment| &mut comment.subject)
+        .filter(|subject| subject.file == file.id() && has_moved(subject))
+        .collect();
+    // Each part is read once for all of them: that runs git.
+    retain_by_fit(&mut lost, file, Fit::Changed);
+    retain_by_fit(&mut lost, other, Fit::Same);
+    for subject in lost {
+        subject.move_to(other, state);
+    }
+}
+
+/// Keeps those whose line fits `file`'s diff like `wanted`.
+fn retain_by_fit(subjects: &mut Vec<&mut Subject>, file: &ChangedFile, wanted: Fit) {
+    if subjects.is_empty() {
+        return;
+    }
+    let places = diff::place_all(file, subjects.iter().map(|s| &s.anchor));
+    let mut fits = places.into_iter().map(|place| place.fit);
+    subjects.retain(|_| fits.next().expect("each has a place") == wanted);
 }
 
 /// The comments on one entry of the list.
 pub fn on_file<'a>(comments: &'a [Comment], file: &FileId) -> impl Iterator<Item = &'a Comment> {
-    comments.iter().filter(move |c| c.file == *file)
+    comments.iter().filter(move |c| c.subject.file == *file)
 }
 
 // ---------------------------------------------------------------------------
@@ -517,13 +572,17 @@ pub fn to_markdown(comments: &[Comment], state: &GitState) -> String {
         if here.is_empty() {
             continue;
         }
-        let places = diff::place_all(file, here.iter().map(|c| &c.anchor));
+        let places = diff::place_all(file, here.iter().map(|c| &c.subject.anchor));
         entries.extend(file_entries(here, places, file));
     }
     for comment in comments {
-        if state.shown_file(&comment.file).is_none() {
+        if state.shown_file(&comment.subject.file).is_none() {
             let gone = "no longer in the diff".to_string();
-            entries.push(entry(comment, comment.anchor.at.new_line(), &[gone]));
+            entries.push(entry(
+                comment,
+                comment.subject.anchor.at.new_line(),
+                &[gone],
+            ));
         }
     }
     entries.join("\n")
@@ -550,29 +609,36 @@ fn placed_entry(comment: &Comment, place: Placement, file: &ChangedFile) -> Stri
     if file.section() == Section::Staged {
         notes.push("staged".to_string());
     }
+    let has_changed = place.fit == Fit::Changed;
+    if file.is_deleted() {
+        // There is nothing to look at but the number the line had.
+        notes.push("the file is deleted".to_string());
+        let at = if has_changed {
+            comment.subject.anchor.at
+        } else {
+            place.at
+        };
+        return entry(comment, at.number(), &notes);
+    }
     let number = match place.at {
-        LineAt::Removed { old, .. } if file.is_deleted() => {
-            notes.push("the file is deleted".to_string());
-            old
-        }
         LineAt::Removed { old, above } => {
             notes.push(format!("removed from above this line, was line {old}"));
             above
         }
         LineAt::New(number) => number,
     };
-    if place.fit == Fit::Changed {
+    if has_changed {
         notes.push("line changed since the comment".to_string());
     }
     entry(comment, number, &notes)
 }
 
 fn entry(comment: &Comment, line: usize, notes: &[String]) -> String {
-    let mut out = format!("## {}:{line}", comment.file.path);
+    let mut out = format!("## {}:{line}", comment.subject.file.path);
     if !notes.is_empty() {
         let _ = write!(out, " ({})", notes.join(", "));
     }
-    let code = comment.anchor.snippet.line();
+    let code = comment.subject.anchor.snippet.line();
     let fence = fence_for(code);
     let _ = write!(out, "\n\n{fence}\n{code}\n{fence}\n\n{}\n", comment.text);
     out
@@ -604,11 +670,14 @@ mod tests {
 
     fn comment_on(code: &str, text: &str) -> Comment {
         Comment {
-            file: id("a.rs", Section::Unstaged),
-            written_on: id("a.rs", Section::Unstaged),
-            anchor: Anchor {
-                at: LineAt::New(3),
-                snippet: Snippet::of(1, &[code]),
+            id: CommentId::random(),
+            subject: Subject {
+                file: id("a.rs", Section::Unstaged),
+                committed_as: "a.rs".into(),
+                anchor: Anchor {
+                    at: LineAt::New(3),
+                    snippet: Snippet::of(1, &[code]),
+                },
             },
             text: text.into(),
         }
@@ -662,7 +731,7 @@ mod tests {
 
     #[test]
     fn draft_box_has_a_row_for_the_caret() {
-        let mut draft = Draft::edit(comment(""));
+        let mut draft = Draft::edit(&comment(""));
         assert_eq!(caret_row(&draft, 20), 1);
         draft.input.insert("one two three\n");
         // 12 columns of text: "one two " / "three" / "".
@@ -673,16 +742,13 @@ mod tests {
     #[test]
     fn draft_becomes_a_comment() {
         let old = comment("old");
-        let staged = id("a.rs", Section::Staged);
-        let mut draft = Draft::edit(old.clone());
+        let mut draft = Draft::edit(&old);
         draft.input.insert(" and new \n");
-        // Staged while it was open.
-        draft.file = staged.clone();
         let new = draft.finish().unwrap();
         assert_eq!(new.text, "old and new");
-        assert_eq!((new.file, new.written_on), (staged, old.file.clone()));
+        assert_eq!((new.id, &new.subject), (old.id, &old.subject));
 
-        let mut empty = Draft::new(old.file, old.anchor);
+        let mut empty = Draft::new(old.subject);
         empty.input.insert("  \n");
         assert_eq!(empty.finish(), None);
     }
@@ -693,19 +759,29 @@ mod tests {
         let store = Store::new(dir.path());
         assert_eq!(store.load().unwrap(), vec![]);
         let (a, b, c) = (comment("a"), comment("b"), comment("c"));
-        store.replace(None, Some(a.clone())).unwrap();
-        store.replace(None, Some(b.clone())).unwrap();
-        // Another drift saw the file being staged before this one did.
-        let mut moved = a;
-        moved.file = id("a.rs", Section::Staged);
-        store.replace(Some(&moved), Some(c.clone())).unwrap();
-        assert_eq!(store.load().unwrap(), vec![c.clone(), b.clone()]);
-        store.replace(Some(&c), None).unwrap();
-        assert_eq!(store.load().unwrap(), vec![b]);
+        // Two that are equal but for their id.
+        let twin = Comment {
+            id: CommentId::random(),
+            ..a.clone()
+        };
+        for new in [&a, &twin, &b] {
+            store.put(new.clone()).unwrap();
+        }
+        let edited = Comment {
+            text: "edited".into(),
+            ..twin.clone()
+        };
+        store.put(edited.clone()).unwrap();
+        let all = vec![a.clone(), edited, b.clone()];
+        assert_eq!(store.load().unwrap(), all);
+        store.put(twin.clone()).unwrap();
+        store.remove(twin.id).unwrap();
+        store.remove(twin.id).unwrap();
+        assert_eq!(store.load().unwrap(), vec![a, b]);
 
         // An unreadable file is reported and left alone, until cleared.
         fs::write(store.path(), "not json").unwrap();
-        assert!(store.replace(None, Some(c)).is_err());
+        assert!(store.put(c).is_err());
         assert_eq!(fs::read_to_string(store.path()).unwrap(), "not json");
         store.clear().unwrap();
         store.clear().unwrap();
@@ -738,6 +814,13 @@ mod tests {
         let deleted = changed_file("a.rs", EditKind::Deleted, Change::Unstaged);
         let text = placed_entry(&c, removed, &deleted);
         assert!(text.starts_with("## a.rs:9 (the file is deleted)\n"));
+        // The comment was on line 3, which was not removed then.
+        let gone = Placement {
+            at: LineAt::New(1),
+            fit: Fit::Changed,
+        };
+        let text = placed_entry(&c, gone, &deleted);
+        assert!(text.starts_with("## a.rs:3 (the file is deleted)\n"));
     }
 
     #[test]
@@ -779,24 +862,37 @@ mod tests {
         let mut comments = [comment("c")];
         let unstaged = || changed_file("a.rs", Modified, Change::Unstaged);
         let staged = || changed_file("a.rs", Modified, Change::Staged);
-        let renamed = || {
+        let renamed = |path| {
             let from = "a.rs".into();
-            changed_file("b.rs", EditKind::Renamed { from }, Change::Staged)
+            changed_file(path, EditKind::Renamed { from }, Change::Staged)
         };
         let mut check = |files, followed, path, section| {
             assert_eq!(follow_files(&mut comments, &GitState { files }), followed);
-            assert_eq!(comments[0].file, id(path, section));
+            assert_eq!(comments[0].subject.file, id(path, section));
         };
         // Partially staged: stays with the part it is about.
         check(vec![staged(), unstaged()], Unchanged, "a.rs", Unstaged);
         // Then all of it is staged, and edited again.
         check(vec![staged()], Moved, "a.rs", Staged);
         check(vec![staged(), unstaged()], Unchanged, "a.rs", Staged);
-        // Gone, then back under another name, then that is undone.
+        // Gone, then back under another name, and another, then that is undone.
         check(vec![], Unchanged, "a.rs", Staged);
-        check(vec![renamed()], Moved, "b.rs", Staged);
+        check(vec![renamed("c.rs")], Moved, "c.rs", Staged);
+        check(vec![renamed("b.rs")], Moved, "b.rs", Staged);
         check(vec![], Unchanged, "b.rs", Staged);
         check(vec![unstaged()], Moved, "a.rs", Unstaged);
+    }
+
+    #[test]
+    fn comment_stays_put_if_neither_part_has_its_line() {
+        // Or it would go back and forth, and be saved again each time.
+        let part = |change| changed_file("a.rs", EditKind::Modified, change);
+        let state = GitState {
+            files: vec![part(Change::Staged), part(Change::Unstaged)],
+        };
+        let mut lost = comment("c");
+        lost.subject.anchor.at = LineAt::Removed { old: 3, above: 3 };
+        assert_eq!(follow_files(&mut [lost], &state), Followed::Unchanged);
     }
 
     #[test]

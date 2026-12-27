@@ -38,7 +38,7 @@ mod testing;
 mod theme;
 mod watch;
 mod wrap;
-use comment::{Comment, Draft, Remark};
+use comment::{Comment, Draft, Remark, Subject};
 use status::fetch_git_state;
 
 // ---------------------------------------------------------------------------
@@ -235,6 +235,19 @@ impl GitState {
         self.file_at_row(self.find_row(id)?)
     }
 
+    /// The path in the last commit of the file that is at `path` now.
+    fn committed_path<'a>(&'a self, path: &'a str) -> &'a str {
+        let renamed_from = |file: &'a ChangedFile| match &file.change {
+            Change::Staged(edit) | Change::Unstaged(edit) => match &edit.kind {
+                EditKind::Renamed { from } => Some(from.as_str()),
+                EditKind::Modified | EditKind::Added | EditKind::Deleted => None,
+            },
+            Change::Untracked => None,
+        };
+        let mut entries = self.files.iter().filter(|f| f.path == path);
+        entries.find_map(renamed_from).unwrap_or(path)
+    }
+
     /// The entry of a partially staged file for its other part.
     fn other_part(&self, file: &ChangedFile) -> Option<&ChangedFile> {
         self.files
@@ -324,10 +337,10 @@ fn render_diff(app: &App, file: &ChangedFile, draft: Option<Draft>) -> Vec<diff:
     let none = BTreeSet::new();
     let id = file.id();
     let revealed = app.expansions.get(&id).unwrap_or(&none);
-    let edited = draft.as_ref().and_then(|d| d.replaces.clone());
+    let edited = draft.as_ref().map(|draft| draft.id);
     // A draft goes last, so that it is right under what was there already.
     let remarks = comment::on_file(&app.comments, &id)
-        .filter(|c| !edited.as_ref().is_some_and(|edited| c.is(edited)))
+        .filter(|c| Some(c.id) != edited)
         .cloned()
         .map(Remark::Comment)
         .chain(draft.map(|draft| Remark::Draft(Box::new(draft))))
@@ -1083,10 +1096,10 @@ fn show_state(app: &mut App, git_state: GitState) {
 
     // Keep the cursor on the same file (same section if possible), or if it is
     // gone, on the nearest remaining one.
-    let draft = open_draft(app).cloned();
+    let mut draft = open_draft(app).cloned();
     let state = &app.git_state;
     let entry = match &draft {
-        Some(draft) => comment::entry_of(&draft.file, &draft.written_on, state),
+        Some(draft) => draft.subject.entry(state),
         None => current.and_then(|id| state.shown_file(&id)),
     };
     let found = entry.and_then(|file| state.find_row(&file.id()));
@@ -1108,8 +1121,10 @@ fn show_state(app: &mut App, git_state: GitState) {
     };
     view.file = file.clone();
     let on_gap = view.gap_at_cursor();
-    let id = file.id();
-    rerender(app, draft.map(|draft| Draft { file: id, ..draft }));
+    if let Some(draft) = &mut draft {
+        draft.subject.move_to(file, &app.git_state);
+    }
+    rerender(app, draft);
     // Keep the cursor on the gap it was on, if that gap still overlaps.
     if let Some(old) = on_gap
         && let AppView::Diff(view) = &mut app.view
@@ -1283,12 +1298,6 @@ fn save_failed(e: &io::Error) -> Notice {
     Notice::Failed(format!("can't save comments: {e}"))
 }
 
-/// Changes the stored comments, see [`comment::Store::replace`].
-fn replace_comment(app: &mut App, old: Option<&Comment>, new: Option<Comment>) -> io::Result<()> {
-    app.comments = app.comment_store.replace(old, new)?;
-    Ok(())
-}
-
 /// The comment being written, if any.
 fn open_draft(app: &mut App) -> Option<&mut Draft> {
     match &mut app.view {
@@ -1304,10 +1313,10 @@ fn start_draft(app: &mut App) {
         return;
     };
     let draft = if let Some(comment) = view.comment_at_cursor() {
-        Ok(Draft::edit(comment.clone()))
+        Ok(Draft::edit(comment))
     } else if let Some(code) = view.code_at_cursor() {
         diff::anchor(&view.file, code)
-            .map(|anchor| Draft::new(view.file.id(), anchor))
+            .map(|anchor| Draft::new(Subject::new(&view.file, anchor, &app.git_state)))
             .ok_or("the file no longer has this line")
     } else {
         Err("move to a line of code to comment")
@@ -1323,8 +1332,16 @@ fn save_draft(app: &mut App) {
     let Some(draft) = open_draft(app).cloned() else {
         return;
     };
-    match replace_comment(app, draft.replaces.as_ref(), draft.finish()) {
-        Ok(()) => close_draft(app),
+    // Clearing the text of a comment deletes it.
+    let saved = match draft.finish() {
+        Some(comment) => app.comment_store.put(comment),
+        None => app.comment_store.remove(draft.id),
+    };
+    match saved {
+        Ok(comments) => {
+            app.comments = comments;
+            close_draft(app);
+        }
         Err(e) => app.notice = Some(save_failed(&e)),
     }
 }
@@ -1344,10 +1361,7 @@ fn close_draft(app: &mut App) {
         app.view = AppView::List;
         return;
     }
-    rerender(app, None);
-    if let AppView::Diff(view) = &mut app.view {
-        view.step_back_to_line();
-    }
+    remove_remark_at_cursor(app);
 }
 
 fn delete_comment_at_cursor(app: &mut App) {
@@ -1355,17 +1369,40 @@ fn delete_comment_at_cursor(app: &mut App) {
         return;
     };
     let on_comment = view.is_on_remark();
-    let Some(comment) = view.comment_at_cursor().cloned() else {
+    let Some(id) = view.comment_at_cursor().map(|comment| comment.id) else {
         app.notice = Some(Notice::Hint("move to a comment to delete it".into()));
         return;
     };
-    if let Err(e) = replace_comment(app, Some(&comment), None) {
-        app.notice = Some(save_failed(&e));
-        return;
+    match app.comment_store.remove(id) {
+        Ok(comments) => app.comments = comments,
+        Err(e) => {
+            app.notice = Some(save_failed(&e));
+            return;
+        }
     }
+    if on_comment {
+        remove_remark_at_cursor(app);
+    } else {
+        rerender(app, None);
+    }
+}
+
+/// Renders the open diff without the remark under the cursor, and moves the
+/// cursor to the row above it: the line it was on, or another remark on that.
+/// If there still is a remark in its place, the cursor stays there.
+fn remove_remark_at_cursor(app: &mut App) {
+    let AppView::Diff(view) = &app.view else {
+        return;
+    };
+    let row = view.cursor;
     rerender(app, None);
-    if on_comment && let AppView::Diff(view) = &mut app.view {
-        view.step_back_to_line();
+    if let AppView::Diff(view) = &mut app.view {
+        // `set_rows` has moved the cursor if the remark was the last row.
+        let in_its_place = view.rows.get(row).filter(|row| row.is_remark());
+        view.cursor = match in_its_place {
+            Some(_) => row,
+            None => row.saturating_sub(1).min(view.last_row()),
+        };
     }
 }
 
@@ -1484,13 +1521,6 @@ impl DiffView {
     fn is_on_remark(&self) -> bool {
         let row = self.rows.get(self.cursor);
         row.is_some_and(diff::DiffRow::is_remark)
-    }
-
-    /// After the remark under the cursor went away, moves to the line it was on.
-    fn step_back_to_line(&mut self) {
-        if !self.is_on_remark() {
-            self.cursor = self.cursor.saturating_sub(1);
-        }
     }
 
     /// Adjusts the viewport so the cursor's row is visible, or, if it is taller
@@ -1744,13 +1774,14 @@ mod tests {
     /// Opens the diff of the selected file with a comment being written.
     fn open_with_draft(app: &mut App) {
         open_diff(app);
-        let file = selected_file(app).unwrap().id();
+        let file = selected_file(app).unwrap().clone();
         let code = ["one", "two"];
         let anchor = diff::Anchor {
             at: diff::LineAt::New(1),
             snippet: snippet::Snippet::of(1, &code),
         };
-        rerender(app, Some(Draft::new(file, anchor)));
+        let subject = Subject::new(&file, anchor, &app.git_state);
+        rerender(app, Some(Draft::new(subject)));
         assert!(open_draft(app).is_some());
     }
 
@@ -1779,7 +1810,7 @@ mod tests {
         assert!(matches!(app.view, AppView::List));
         assert_eq!(app.comments.len(), 1);
         assert_eq!(app.comments[0].text, "a quick eye");
-        assert_eq!(app.comments[0].file, id("a.rs", Section::Unstaged));
+        assert_eq!(app.comments[0].subject.file, id("a.rs", Section::Unstaged));
     }
 
     #[test]
@@ -1813,7 +1844,7 @@ mod tests {
         handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
         assert_eq!(app.comments.len(), 1);
         assert_eq!(app.comments[0].text, "first second");
-        assert_eq!(app.comments[0].file, id("a.rs", Section::Staged));
+        assert_eq!(app.comments[0].subject.file, id("a.rs", Section::Staged));
     }
 
     #[test]
@@ -1837,7 +1868,7 @@ mod tests {
                 files: vec![renamed],
             },
         );
-        assert_eq!(app.comments[0].file, id("c.rs", Section::Staged));
+        assert_eq!(app.comments[0].subject.file, id("c.rs", Section::Staged));
         handle_key(&mut app, KeyEvent::from(KeyCode::Char('c')));
         type_text(&mut app, " second");
         show_state(&mut app, two_files());
@@ -1845,7 +1876,39 @@ mod tests {
         handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
         assert_eq!(app.comments.len(), 1);
         assert_eq!(app.comments[0].text, "first second");
-        assert_eq!(app.comments[0].file, id("a.rs", Section::Unstaged));
+        assert_eq!(app.comments[0].subject.file, id("a.rs", Section::Unstaged));
+    }
+
+    #[test]
+    fn cursor_goes_back_to_the_line_of_a_closed_comment() {
+        let dir = TempDir::new("cursor");
+        let mut app = app(&dir);
+        let path = dir.path().join("new.txt");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let path = path.to_str().unwrap().to_string();
+        let change = Change::Untracked;
+        app.git_state.files = vec![ChangedFile { path, change }];
+        open_diff(&mut app);
+        let line_at_cursor = |app: &App| match &app.view {
+            AppView::Diff(view) => view.code_at_cursor().map(|code| code.text.clone()),
+            AppView::List => None,
+        };
+        let press = |app: &mut App, code| {
+            handle_key(app, KeyEvent::from(code));
+        };
+        // On the last row, and on one in the middle.
+        for (moves, line) in [("G", "three"), ("Gk", "two")] {
+            type_text(&mut app, moves);
+            type_text(&mut app, "cno");
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(line_at_cursor(&app).as_deref(), Some(line));
+            type_text(&mut app, "cyes");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(line_at_cursor(&app), None, "on the saved comment");
+            assert_eq!(app.comments[0].subject.anchor.snippet.line(), line);
+            type_text(&mut app, "d");
+            assert_eq!(line_at_cursor(&app).as_deref(), Some(line));
+        }
     }
 
     #[test]

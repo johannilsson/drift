@@ -72,12 +72,9 @@ fn comment(path: &str, at: &Value, line: &str, above: &[&str], below: &[&str]) -
     let entry = json!({ "path": path, "section": "Unstaged" });
     let side = |lines: &[&str]| json!({ "lines": lines, "telling": lines.len() });
     let snippet = json!({ "line": line, "above": side(above), "below": side(below) });
-    json!({
-        "file": entry,
-        "written_on": entry,
-        "anchor": { "at": at, "snippet": snippet },
-        "text": "why?",
-    })
+    let anchor = json!({ "at": at, "snippet": snippet });
+    let subject = json!({ "file": entry, "committed_as": path, "anchor": anchor });
+    json!({ "id": 1, "subject": subject, "text": "why?" })
 }
 
 fn lines(count: usize) -> Vec<String> {
@@ -141,22 +138,62 @@ fn comment_on_a_removed_line_goes_along_when_only_that_is_staged() {
 }
 
 #[test]
-fn comment_comes_back_when_a_rename_is_undone() {
-    let repo = Repo::new("rename");
+fn comment_on_a_staged_line_goes_along_when_only_that_is_unstaged() {
+    let repo = Repo::new("unstaged-hunk");
+    let old = lines(60);
+    repo.commit("a.txt", &text(&old));
+    let mut last = old.clone();
+    last[49] = "fifty".into();
+    let mut both = last.clone();
+    both[9] = "ten".into();
+    let mut staged = comment("a.txt", &json!({ "New": 10 }), "ten", &[], &[]);
+    staged["subject"]["file"]["section"] = json!("Staged");
+    repo.save(&[staged]);
+    repo.write("a.txt", &text(&both));
+    repo.git(&["add", "a.txt"]);
+    assert_eq!(repo.headings(), ["a.txt:10 (staged)"]);
+
+    repo.write("a.txt", &text(&last));
+    repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", &text(&both));
+    assert_eq!(repo.headings(), ["a.txt:10"]);
+}
+
+/// A repository with a changed `a.txt` that was renamed to `b.txt`, and a comment
+/// on its line 30 as drift stores it then.
+fn renamed(name: &str) -> Repo {
+    let repo = Repo::new(name);
     let mut file = lines(40);
     repo.commit("a.txt", &text(&file));
     file[29] = "changed".into();
     repo.write("a.txt", &text(&file));
-    let mut moved = comment("a.txt", &json!({ "New": 30 }), "changed", &[], &[]);
-    repo.save(std::slice::from_ref(&moved));
+    let mut comment = comment("a.txt", &json!({ "New": 30 }), "changed", &[], &[]);
+    repo.save(std::slice::from_ref(&comment));
     repo.git(&["mv", "a.txt", "b.txt"]);
     assert_eq!(repo.headings(), ["b.txt:30"]);
+    comment["subject"]["file"]["path"] = json!("b.txt");
+    repo.save(&[comment]);
+    repo
+}
 
-    // As it is stored once drift saw the rename.
-    moved["file"]["path"] = json!("b.txt");
-    repo.save(&[moved]);
-    repo.git(&["mv", "b.txt", "a.txt"]);
+#[test]
+fn comment_follows_a_file_that_is_renamed_again() {
+    let repo = renamed("renamed-again");
+    repo.git(&["mv", "b.txt", "c.txt"]);
+    assert_eq!(repo.headings(), ["c.txt:30"]);
+    repo.git(&["mv", "c.txt", "a.txt"]);
     assert_eq!(repo.headings(), ["a.txt:30"]);
+}
+
+#[test]
+fn comment_does_not_move_to_a_new_file_with_the_old_name() {
+    let repo = renamed("old-name");
+    repo.git(&["add", "b.txt"]);
+    repo.commit("c.txt", "");
+    let gone = "b.txt:30 (no longer in the diff)";
+    assert_eq!(repo.headings(), [gone]);
+    repo.write("a.txt", "changed\n");
+    assert_eq!(repo.headings(), [gone]);
 }
 
 #[test]
@@ -168,10 +205,14 @@ fn comments_in_a_deleted_file_have_its_line_numbers() {
         let at = json!({ "Removed": { "old": old, "above": 1 } });
         comment("a.txt", &at, &format!("line {old}"), &[], &[])
     };
-    repo.save(&[on(20), on(3)]);
+    // This one was on a line that was added before the file was deleted.
+    let added = comment("a.txt", &json!({ "New": 31 }), "line 31", &[], &[]);
+    repo.save(&[on(20), on(3), added]);
     let note = "(the file is deleted)";
-    let expected = [format!("a.txt:3 {note}"), format!("a.txt:20 {note}")];
-    assert_eq!(repo.headings(), expected);
+    let mut headings = repo.headings();
+    headings.sort();
+    let expected = [20, 3, 31].map(|line| format!("a.txt:{line} {note}"));
+    assert_eq!(headings, expected);
 }
 
 #[test]

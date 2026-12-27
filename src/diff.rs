@@ -85,6 +85,13 @@ impl LineAt {
             .then(old_line(self).cmp(&old_line(other)))
     }
 
+    /// The line's number in the file it is in: the old one if it was removed.
+    pub fn number(self) -> usize {
+        match self {
+            LineAt::New(number) | LineAt::Removed { old: number, .. } => number,
+        }
+    }
+
     /// The line in the new file to look at for this one.
     pub fn new_line(self) -> usize {
         match self {
@@ -394,7 +401,7 @@ impl<'a> Sides<'a> {
     /// What a comment on `code` is anchored by, or `None` if that line is not
     /// there.
     fn anchor(&self, code: &CodeLine) -> Option<Anchor> {
-        let number = number_in_file(code.at);
+        let number = code.at.number();
         let file = texts(self.file(code.at));
         let is_there = file.get(number.checked_sub(1)?) == Some(&code.text.as_str());
         is_there.then(|| Anchor {
@@ -406,7 +413,7 @@ impl<'a> Sides<'a> {
     /// Finds the line `anchor` is about, or failing that its place.
     fn place(&self, anchor: &Anchor) -> Placement {
         let file = self.file(anchor.at);
-        let found = anchor.snippet.find(number_in_file(anchor.at), &texts(file));
+        let found = anchor.snippet.find(anchor.at.number(), &texts(file));
         // The file has no such line only if it is empty.
         let at = file.get(found.number - 1).map_or(LineAt::New(1), |l| l.at);
         match (found.fit, anchor.at, at) {
@@ -420,13 +427,6 @@ impl<'a> Sides<'a> {
                 fit: Fit::Changed,
             },
         }
-    }
-}
-
-/// The line's number in the file it is in: the old one if it was removed.
-fn number_in_file(at: LineAt) -> usize {
-    match at {
-        LineAt::New(number) | LineAt::Removed { old: number, .. } => number,
     }
 }
 
@@ -467,11 +467,6 @@ pub fn place_all<'a>(
     let changes = FileChanges::read(file);
     let sides = changes.sides();
     anchors.map(|a| sides.place(a)).collect()
-}
-
-/// Whether the file's diff still has the line `anchor` is about.
-pub fn has_line(file: &ChangedFile, anchor: &Anchor) -> bool {
-    FileChanges::read(file).sides().place(anchor).fit == Fit::Same
 }
 
 /// Puts each remark under its line, after those already there. One whose line
