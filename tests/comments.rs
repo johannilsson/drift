@@ -194,6 +194,34 @@ fn comment_does_not_move_to_a_new_file_with_the_old_name() {
     assert_eq!(repo.headings(), [gone]);
     repo.write("a.txt", "changed\n");
     assert_eq!(repo.headings(), [gone]);
+
+    // Nor when the file it was on is gone too.
+    repo.git(&["rm", "-q", "b.txt"]);
+    repo.commit("c.txt", "more\n");
+    assert_eq!(repo.headings(), [gone]);
+    repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", "changed\nagain\n");
+    assert_eq!(repo.headings(), [gone]);
+}
+
+#[test]
+fn comment_stays_with_its_part_if_that_still_has_the_line_or_edited_it() {
+    let repo = Repo::new("both-parts");
+    let mut file = lines(60);
+    repo.commit("a.txt", &text(&file));
+    file[9] = "ten".into();
+    repo.write("a.txt", &text(&file));
+    repo.git(&["add", "a.txt"]);
+    // Both parts have this line.
+    let mut staged = comment("a.txt", &json!({ "New": 11 }), "line 11", &[], &[]);
+    staged["subject"]["file"]["section"] = json!("Staged");
+    // This line was edited after it was staged.
+    let edited = comment("a.txt", &json!({ "New": 10 }), "ten", &[], &[]);
+    file[9] = "ten!".into();
+    repo.write("a.txt", &text(&file));
+    repo.save(&[staged, edited]);
+    let marked = "a.txt:10 (line changed since the comment)";
+    assert_eq!(repo.headings(), ["a.txt:11 (staged)", marked]);
 }
 
 #[test]

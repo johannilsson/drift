@@ -4,6 +4,7 @@
 //! they outlive drift without showing up in git. The file is read again before
 //! each change, so several drifts, and `drift comments --clear`, can share it.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
@@ -37,7 +38,7 @@ pub struct Subject {
     /// The file's entry in the list, kept up to date by [`follow_files`].
     pub file: FileId,
     /// The file's path in the last commit, which is another one if it was
-    /// renamed since. Kept up to date likewise.
+    /// renamed since. Kept up to date likewise, for as long as the file exists.
     committed_as: String,
     pub anchor: Anchor,
 }
@@ -46,28 +47,34 @@ impl Subject {
     pub fn new(file: &ChangedFile, anchor: Anchor, state: &GitState) -> Self {
         Subject {
             file: file.id(),
-            committed_as: state.committed_path(&file.path).to_string(),
+            committed_as: state.committed_path(file).to_string(),
             anchor,
         }
     }
 
-    pub fn move_to(&mut self, file: &ChangedFile, state: &GitState) {
+    fn move_to(&mut self, file: &ChangedFile, state: &GitState) {
         self.file = file.id();
-        self.committed_as = state.committed_path(&file.path).to_string();
+        self.committed_as = state.committed_path(file).to_string();
     }
 
-    /// The file's entry in the list now, if it has one.
-    pub fn entry<'a>(&self, state: &'a GitState) -> Option<&'a ChangedFile> {
-        state.shown_file(&self.file).or_else(|| {
+    /// Moves to the entry the file has in the list now, if it has one.
+    fn follow_file(&mut self, state: &GitState) {
+        if let Some(file) = state.shown_file(&self.file) {
+            self.move_to(file, state);
+        } else if fs::symlink_metadata(&self.file.path).is_ok() {
+            // It has no changes, so the last commit has it under this name.
+            self.committed_as.clone_from(&self.file.path);
+        } else if !state.is_new(&self.committed_as) {
             // Renamed back, or to yet another name: git knows either only by the
-            // committed one. If the file is still there, it just has no changes.
-            let is_gone = fs::symlink_metadata(&self.file.path).is_err();
+            // committed one. A new file with that name is another file.
             let committed = FileId {
                 path: self.committed_as.clone(),
                 section: self.file.section,
             };
-            is_gone.then(|| state.shown_file(&committed)).flatten()
-        })
+            if let Some(file) = state.shown_file(&committed) {
+                self.move_to(file, state);
+            }
+        }
     }
 }
 
@@ -490,29 +497,39 @@ pub enum Followed {
 ///
 /// A comment stays with the part of a file it is about: once it is on the staged
 /// part, new unstaged changes don't take it along.
-pub fn follow_files(comments: &mut [Comment], state: &GitState) -> Followed {
-    let before = comments.to_vec();
-    for Comment { subject, .. } in &mut *comments {
-        if let Some(file) = subject.entry(state) {
-            subject.move_to(file, state);
+pub fn follow_files<'a>(
+    subjects: impl IntoIterator<Item = &'a mut Subject>,
+    state: &GitState,
+) -> Followed {
+    let mut subjects: Vec<&mut Subject> = subjects.into_iter().collect();
+    let before: Vec<Subject> = subjects.iter().map(|s| (**s).clone()).collect();
+    for subject in &mut subjects {
+        subject.follow_file(state);
+    }
+    // Only the files with comments: there can be very many others.
+    let commented: HashSet<FileId> = subjects.iter().map(|s| s.file.clone()).collect();
+    for id in &commented {
+        if let Some(file) = state.shown_file(id)
+            && let Some(other) = state.other_part(file)
+        {
+            follow_lines(&mut subjects, file, other, state);
         }
     }
-    for file in &state.files {
-        if let Some(other) = state.other_part(file) {
-            follow_lines(comments, file, other, state);
-        }
-    }
-    if comments == before {
+    if subjects
+        .iter()
+        .zip(&before)
+        .all(|(now, then)| **now == *then)
+    {
         Followed::Unchanged
     } else {
         Followed::Moved
     }
 }
 
-/// Moves comments whose line went from one part of a partially staged file,
+/// Moves those whose line went from one part of a partially staged file,
 /// `file`, to the `other`.
 fn follow_lines(
-    comments: &mut [Comment],
+    subjects: &mut [&mut Subject],
     file: &ChangedFile,
     other: &ChangedFile,
     state: &GitState,
@@ -524,9 +541,9 @@ fn follow_lines(
         // staged, and the comment is about the line that is gone.
         LineAt::New(_) => file.section() == Section::Staged,
     };
-    let mut lost: Vec<&mut Subject> = comments
+    let mut lost: Vec<&mut Subject> = subjects
         .iter_mut()
-        .map(|comment| &mut comment.subject)
+        .map(|subject| &mut **subject)
         .filter(|subject| subject.file == file.id() && has_moved(subject))
         .collect();
     // Each part is read once for all of them: that runs git.
@@ -867,7 +884,8 @@ mod tests {
             changed_file(path, EditKind::Renamed { from }, Change::Staged)
         };
         let mut check = |files, followed, path, section| {
-            assert_eq!(follow_files(&mut comments, &GitState { files }), followed);
+            let subjects = comments.iter_mut().map(|c| &mut c.subject);
+            assert_eq!(follow_files(subjects, &GitState { files }), followed);
             assert_eq!(comments[0].subject.file, id(path, section));
         };
         // Partially staged: stays with the part it is about.
@@ -884,15 +902,35 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_file_has_its_own_name_in_the_last_commit() {
+        // Renamed from a.rs, and that was committed.
+        let dir = TempDir::new("committed-name");
+        let path = dir.path().join("b.rs");
+        fs::write(&path, "").unwrap();
+        let mut subject = comment("c").subject;
+        subject.file.path = path.to_str().unwrap().into();
+        let state = |files| GitState { files };
+        let follow = |subject: &mut Subject, state| follow_files([subject], &state);
+        assert_eq!(follow(&mut subject, state(vec![])), Followed::Moved);
+        assert_eq!(follow(&mut subject, state(vec![])), Followed::Unchanged);
+
+        // On a branch without that commit.
+        fs::remove_file(&path).unwrap();
+        let old_name = changed_file("a.rs", EditKind::Modified, Change::Unstaged);
+        let there = state(vec![old_name]);
+        assert_eq!(follow(&mut subject, there), Followed::Unchanged);
+    }
+
+    #[test]
     fn comment_stays_put_if_neither_part_has_its_line() {
         // Or it would go back and forth, and be saved again each time.
         let part = |change| changed_file("a.rs", EditKind::Modified, change);
         let state = GitState {
             files: vec![part(Change::Staged), part(Change::Unstaged)],
         };
-        let mut lost = comment("c");
-        lost.subject.anchor.at = LineAt::Removed { old: 3, above: 3 };
-        assert_eq!(follow_files(&mut [lost], &state), Followed::Unchanged);
+        let mut lost = comment("c").subject;
+        lost.anchor.at = LineAt::Removed { old: 3, above: 3 };
+        assert_eq!(follow_files([&mut lost], &state), Followed::Unchanged);
     }
 
     #[test]
