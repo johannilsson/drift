@@ -874,8 +874,9 @@ fn open_editor(
 
 const USAGE: &str = "usage: drift [--theme <name>] [--list-themes]
        drift comments [--all | --clear]
-       drift comments reply <id> <text>
-       drift comments resolve <id> [<text>]
+       drift comments reply [--author <name>] <id> <text>
+       drift comments resolve [--author <name>] <id> <text>
+       drift comments resolve <id>
        drift comments reopen <id>
 
 Commands:
@@ -886,7 +887,8 @@ Commands:
   comments resolve  mark a comment as dealt with, with an answer if given
   comments reopen   mark it as open again
 
-A <text> of - is read from standard input.
+A <text> of - is read from standard input. --author says who the answer is
+from; without it, it is shown as from the agent.
 
 Options:
   --theme <name>   color theme (also $DRIFT_THEME); default: auto, which
@@ -939,8 +941,11 @@ fn parse_args() -> Invocation {
             }
             "comments" => {
                 let rest: Vec<String> = args.collect();
-                let reply = |text: &str| {
-                    read_reply(text).unwrap_or_else(|e| fail(format!("can't reply: {e}")))
+                let reply = |author, text: &str| {
+                    read_reply(author, text).unwrap_or_else(|e| fail(format!("can't reply: {e}")))
+                };
+                let named = |name: &str| {
+                    read_author(name).unwrap_or_else(|e| fail(format!("can't reply: {e}")))
                 };
                 let answer = |id: &str, change| {
                     Invocation::Answer(Answer {
@@ -952,10 +957,20 @@ fn parse_args() -> Invocation {
                     [] => return Invocation::PrintComments(Export::Open),
                     ["--all"] => return Invocation::PrintComments(Export::All),
                     ["--clear"] => return Invocation::ClearComments,
-                    ["reply", id, text] => return answer(id, AnswerChange::Reply(reply(text))),
+                    ["reply", "--author", name, id, text] => {
+                        return answer(id, AnswerChange::Reply(reply(named(name), text)));
+                    }
+                    ["reply", id, text] => {
+                        return answer(id, AnswerChange::Reply(reply(Author::Agent, text)));
+                    }
                     ["resolve", id] => return answer(id, AnswerChange::Resolve(None)),
+                    ["resolve", "--author", name, id, text] => {
+                        let reply = reply(named(name), text);
+                        return answer(id, AnswerChange::Resolve(Some(reply)));
+                    }
                     ["resolve", id, text] => {
-                        return answer(id, AnswerChange::Resolve(Some(reply(text))));
+                        let reply = reply(Author::Agent, text);
+                        return answer(id, AnswerChange::Resolve(Some(reply)));
                     }
                     ["reopen", id] => return answer(id, AnswerChange::Reopen),
                     ["-h" | "--help"] => help(),
@@ -991,23 +1006,33 @@ fn parse_args() -> Invocation {
     Invocation::Watch(theme)
 }
 
+/// `text` cleaned like typed text, as it is drawn the same way.
+fn clean(text: &str) -> io::Result<String> {
+    let mut input = comment::Input::default();
+    input.insert(text);
+    let text = input.text().trim().to_string();
+    if text.is_empty() {
+        return Err(io::Error::other("the text is empty"));
+    }
+    Ok(text)
+}
+
+/// The author that `--author name` gives.
+fn read_author(name: &str) -> io::Result<Author> {
+    // It stands in a box's border, so on one line.
+    Ok(Author::Named(clean(&name.replace(['\r', '\n'], " "))?))
+}
+
 /// The reply that the argument `text` gives.
-fn read_reply(text: &str) -> io::Result<Reply> {
+fn read_reply(author: Author, text: &str) -> io::Result<Reply> {
     let text = if text == "-" {
         io::read_to_string(io::stdin())?
     } else {
         text.to_string()
     };
-    // Cleaned like typed text, as it is drawn the same way.
-    let mut input = comment::Input::default();
-    input.insert(&text);
-    let text = input.text().trim().to_string();
-    if text.is_empty() {
-        return Err(io::Error::other("the text is empty"));
-    }
     Ok(Reply {
-        author: Author::Agent,
-        text,
+        author,
+        text: clean(&text)?,
     })
 }
 
@@ -2175,7 +2200,7 @@ mod tests {
         type_text(&mut app, "rR");
         // One from a tool arrives while the reviewer is typing.
         let id = app.comments[0].id.to_string();
-        let change = AnswerChange::Reply(read_reply("because").unwrap());
+        let change = AnswerChange::Reply(read_reply(Author::Agent, "because").unwrap());
         answer_comment(&app.comment_store, Answer { id, change }).unwrap();
         show_state(&mut app, two_files());
         let shown = open_draft(&mut app).map(|draft| match &draft.purpose {
@@ -2194,7 +2219,7 @@ mod tests {
         let replies: Vec<(Author, &str)> = comment
             .replies
             .iter()
-            .map(|r| (r.author, r.text.as_str()))
+            .map(|r| (r.author.clone(), r.text.as_str()))
             .collect();
         let expected = [(Author::Agent, "because"), (Author::Reviewer, "but why?")];
         assert_eq!(replies, expected);

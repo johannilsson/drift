@@ -35,11 +35,12 @@ The tool can answer them, using the id:
 
 ```sh
 drift comments reply 1a2b3c4d "This is needed for empty files."
-drift comments resolve 1a2b3c4d "Renamed it."  # the text is optional
+drift comments resolve --author Claude 1a2b3c4d "Renamed it."
+drift comments resolve 1a2b3c4d  # without saying anything
 drift comments reopen 1a2b3c4d
 ```
 
-A text of `-` is read from standard input. The markdown ends with these instructions, so pasting it is enough for the tool to know how to answer. Replies show under their comment in the diff as they come in, marked `agent`. Press `R` on a comment to answer back; your replies are marked `you`, and the markdown says which are whose. A resolved comment stays in the diff, marked as such, until you delete or clear it. Replying to it or editing its text reopens it.
+A text of `-` is read from standard input. The markdown ends with these instructions, so pasting it is enough for the tool to know how to answer. Replies show under their comment in the diff as they come in, under the name given with `--author`, or else `agent`. Press `R` on a comment to answer back; your replies are marked `you`, and the markdown says which are whose. A resolved comment stays in the diff, marked as such, until you delete or clear it. Replying to it or editing its text reopens it.
 
 A comment follows its line when the code around it moves, and its file when that is staged, unstaged or, if it is already committed, renamed with `git mv`. drift finds the line by its text and, if the file has more lines like it, by just as much of the code around it as tells them apart. If any of that was edited, or is no longer in one place only, the comment stays near its old place and is marked `line changed since`. It then may still be right, but check it before you act on it.
 

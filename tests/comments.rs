@@ -274,11 +274,11 @@ fn comment_is_answered_and_resolved_by_its_id() {
         "{text}"
     );
 
-    print(&["comments", "resolve", id, "done"]);
+    print(&["comments", "resolve", "--author", "Claude", id, "done"]);
     assert_eq!(print(&["comments"]), "");
     let text = print(&["comments", "--all"]);
     assert!(text.contains("(resolved, no longer in the diff)"), "{text}");
-    assert!(text.contains("> done\n"), "{text}");
+    assert!(text.contains("Reply from Claude:\n\n> done\n"), "{text}");
 
     print(&["comments", "reopen", id]);
     assert_eq!(repo.headings(), ["a.txt:1 (no longer in the diff)"]);

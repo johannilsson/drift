@@ -107,12 +107,14 @@ pub struct Reply {
 }
 
 /// Who wrote a reply.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Author {
-    /// Through `drift comments`.
+    /// Through `drift comments`, without giving a name.
     #[default]
     Agent,
-    /// In drift itself.
+    /// Through `drift comments`, under this name.
+    Named(String),
+    /// In drift itself, where all comments are written too.
     Reviewer,
 }
 
@@ -468,7 +470,7 @@ fn caret_in(rows: &[Range<usize>], caret: usize) -> usize {
 
 /// A part of a box: its text, under a divider if it is a reply.
 struct Part<'a> {
-    label: Option<&'static str>,
+    label: Option<&'a str>,
     text: &'a str,
     /// Set in the part being written.
     caret: Option<usize>,
@@ -477,15 +479,16 @@ struct Part<'a> {
 impl<'a> Part<'a> {
     fn reply(reply: &'a Reply) -> Self {
         Part {
-            label: Some(author_label(reply.author)),
+            label: Some(author_label(&reply.author)),
             text: &reply.text,
             caret: None,
         }
     }
 }
 
-fn author_label(author: Author) -> &'static str {
+fn author_label(author: &Author) -> &str {
     match author {
+        Author::Named(name) => name,
         Author::Agent => "agent",
         Author::Reviewer => "you",
     }
@@ -510,7 +513,7 @@ fn draft_parts(draft: &Draft) -> Vec<Part<'_>> {
         Purpose::Reply { to } => {
             let mut parts = comment_parts(&to.text, None, &to.replies);
             parts.push(Part {
-                label: Some(author_label(Author::Reviewer)),
+                label: Some(author_label(&Author::Reviewer)),
                 text,
                 caret,
             });
@@ -557,14 +560,16 @@ fn body(text: &str, caret: Option<usize>, columns: usize) -> Vec<Line<'static>> 
 /// The screen rows of a remark: its text and the replies to it in a box.
 pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<Line<'static>> {
     let t = theme::current();
-    let label = |text, color: Color| Span::styled(text, Style::default().fg(color));
+    let label = |text: String, color: Color| Span::styled(text, Style::default().fg(color));
 
-    let mut title = vec![label("comment", t.accent)];
+    // Named by its author, like the replies under it.
+    let author = author_label(&Author::Reviewer);
+    let mut title = vec![label(author.into(), t.accent)];
     if let Some(Status::Resolved) = placed.comment().map(|c| c.status) {
-        title.push(label(" · resolved", t.added));
+        title.push(label(" · resolved".into(), t.added));
     }
     if placed.placement.fit == Fit::Changed {
-        title.push(label(" · line changed since", t.modified));
+        title.push(label(" · line changed since".into(), t.modified));
     }
     let (parts, border_color, footer) = match &placed.remark {
         Remark::Draft(draft) => (
@@ -616,7 +621,7 @@ pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<
     let mut lines = vec![Line::from(border(&TOP, title, LabelSide::Left, inner))];
     for part in parts {
         if let Some(author) = part.label {
-            let title = vec![label(author, t.dim)];
+            let title = vec![label(author.to_string(), t.dim)];
             let divider = border(&DIVIDER, title, LabelSide::Left, inner);
             lines.push(Line::from(divider));
         }
@@ -866,8 +871,9 @@ impl Export {
 const HOW_TO_ANSWER: &str = "\
 ---
 
-To answer a comment, run `drift comments reply <id> \"<text>\"`. When you have
-dealt with it, run `drift comments resolve <id> \"<what you did>\"`.
+To answer a comment, run `drift comments reply --author <your name> <id> \"<text>\"`.
+When you have dealt with it, run
+`drift comments resolve --author <your name> <id> \"<what you did>\"`.
 ";
 
 /// The comments `export` picks as markdown, in the order of the file list and
@@ -968,11 +974,12 @@ fn entry(comment: &Comment, line: usize, notes: &[String]) -> String {
     for reply in &comment.replies {
         // Quoted, so that nothing in it passes for another comment.
         let quoted: Vec<String> = reply.text.lines().map(|l| format!("> {l}")).collect();
-        let from = match reply.author {
-            Author::Agent => "agent",
-            Author::Reviewer => "reviewer",
+        let from = match &reply.author {
+            Author::Named(name) => name,
+            Author::Agent => "the agent",
+            Author::Reviewer => "the reviewer",
         };
-        let _ = write!(out, "\nReply from the {from}:\n\n{}\n", quoted.join("\n"));
+        let _ = write!(out, "\nReply from {from}:\n\n{}\n", quoted.join("\n"));
     }
     out
 }
