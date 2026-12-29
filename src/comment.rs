@@ -100,7 +100,20 @@ pub struct Comment {
 /// An answer to a comment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
+    /// Only tools could reply in files written before authors were kept.
+    #[serde(default)]
+    pub author: Author,
     pub text: String,
+}
+
+/// Who wrote a reply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Author {
+    /// Through `drift comments`.
+    #[default]
+    Agent,
+    /// In drift itself.
+    Reviewer,
 }
 
 /// Whether a comment still asks for something.
@@ -120,15 +133,38 @@ impl Status {
     }
 }
 
-/// A comment being written.
+/// A comment, or a reply to one, being written.
 #[derive(Debug, Clone)]
 pub struct Draft {
-    /// That of the comment being edited, or a new one.
+    /// That of the comment being edited or replied to, or a new one.
     pub id: CommentId,
     pub subject: Subject,
     pub input: Input,
-    /// To the comment being edited, shown below what is written.
-    pub replies: Vec<Reply>,
+    pub purpose: Purpose,
+}
+
+/// What the text of a draft becomes.
+#[derive(Debug, Clone)]
+pub enum Purpose {
+    /// The text of a comment, with the replies it has shown below.
+    Comment { replies: Vec<Reply> },
+    /// A reply, shown below what it answers.
+    Reply { to: Box<Comment> },
+}
+
+/// What saving a draft does.
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    /// Adds the comment, or takes the place of the one with its id.
+    Put(Comment),
+    /// Deletes the comment, as its text was cleared.
+    Remove,
+    Reply {
+        to: Comment,
+        reply: Reply,
+    },
+    /// Nothing, as no reply was written.
+    Nothing,
 }
 
 impl Draft {
@@ -137,7 +173,9 @@ impl Draft {
             id: CommentId::random(),
             subject,
             input: Input::default(),
-            replies: Vec::new(),
+            purpose: Purpose::Comment {
+                replies: Vec::new(),
+            },
         }
     }
 
@@ -146,20 +184,57 @@ impl Draft {
             id: comment.id,
             subject: comment.subject.clone(),
             input: Input::new(comment.text.clone()),
-            replies: comment.replies.clone(),
+            purpose: Purpose::Comment {
+                replies: comment.replies.clone(),
+            },
         }
     }
 
-    /// The comment this makes when saved, or `None` if nothing was written.
-    pub fn finish(&self) -> Option<Comment> {
-        let text = self.input.text.trim();
-        (!text.is_empty()).then(|| Comment {
-            id: self.id,
-            subject: self.subject.clone(),
-            text: text.to_string(),
-            replies: self.replies.clone(),
-            status: Status::Open,
-        })
+    pub fn reply(comment: &Comment) -> Self {
+        Draft {
+            id: comment.id,
+            subject: comment.subject.clone(),
+            input: Input::default(),
+            purpose: Purpose::Reply {
+                to: Box::new(comment.clone()),
+            },
+        }
+    }
+
+    /// Takes in the replies that came while this was being written.
+    pub fn refresh(&mut self, comments: &[Comment]) {
+        let Some(now) = comments.iter().find(|c| c.id == self.id) else {
+            return;
+        };
+        match &mut self.purpose {
+            Purpose::Comment { replies } => replies.clone_from(&now.replies),
+            Purpose::Reply { to } => to.as_mut().clone_from(now),
+        }
+    }
+
+    pub fn finish(&self) -> Outcome {
+        let text = self.input.text.trim().to_string();
+        match &self.purpose {
+            Purpose::Comment { .. } if text.is_empty() => Outcome::Remove,
+            Purpose::Comment { replies } => Outcome::Put(Comment {
+                id: self.id,
+                subject: self.subject.clone(),
+                text,
+                replies: replies.clone(),
+                status: Status::Open,
+            }),
+            Purpose::Reply { .. } if text.is_empty() => Outcome::Nothing,
+            Purpose::Reply { to } => Outcome::Reply {
+                to: Comment {
+                    subject: self.subject.clone(),
+                    ..(**to).clone()
+                },
+                reply: Reply {
+                    author: Author::Reviewer,
+                    text,
+                },
+            },
+        }
     }
 }
 
@@ -391,11 +466,72 @@ fn caret_in(rows: &[Range<usize>], caret: usize) -> usize {
         .expect("the first row starts at 0")
 }
 
+/// A part of a box: its text, under a divider if it is a reply.
+struct Part<'a> {
+    label: Option<&'static str>,
+    text: &'a str,
+    /// Set in the part being written.
+    caret: Option<usize>,
+}
+
+impl<'a> Part<'a> {
+    fn reply(reply: &'a Reply) -> Self {
+        Part {
+            label: Some(author_label(reply.author)),
+            text: &reply.text,
+            caret: None,
+        }
+    }
+}
+
+fn author_label(author: Author) -> &'static str {
+    match author {
+        Author::Agent => "agent",
+        Author::Reviewer => "you",
+    }
+}
+
+/// The parts of a comment's box: its text, then the replies.
+fn comment_parts<'a>(text: &'a str, caret: Option<usize>, replies: &'a [Reply]) -> Vec<Part<'a>> {
+    let first = Part {
+        label: None,
+        text,
+        caret,
+    };
+    std::iter::once(first)
+        .chain(replies.iter().map(Part::reply))
+        .collect()
+}
+
+fn draft_parts(draft: &Draft) -> Vec<Part<'_>> {
+    let (text, caret) = (&draft.input.text, Some(draft.input.caret));
+    match &draft.purpose {
+        Purpose::Comment { replies } => comment_parts(text, caret, replies),
+        Purpose::Reply { to } => {
+            let mut parts = comment_parts(&to.text, None, &to.replies);
+            parts.push(Part {
+                label: Some(author_label(Author::Reviewer)),
+                text,
+                caret,
+            });
+            parts
+        }
+    }
+}
+
 /// The screen row of a draft's box that holds its caret.
 pub fn caret_row(draft: &Draft, columns: usize) -> usize {
-    let rows = wrap_words(&draft.input.text, text_width(columns));
     // The top border comes first.
-    1 + caret_in(&rows, draft.input.caret)
+    let mut above = 1;
+    for part in draft_parts(draft) {
+        above += usize::from(part.label.is_some());
+        let rows = wrap_words(part.text, text_width(columns));
+        match part.caret {
+            Some(caret) => return above + caret_in(&rows, caret),
+            None => above += rows.len(),
+        }
+    }
+    unreachable!("a draft's box has a part with the caret")
 }
 
 /// The rows of a box that hold `text`, with a caret if it is being written.
@@ -430,11 +566,9 @@ pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<
     if placed.placement.fit == Fit::Changed {
         title.push(label(" · line changed since", t.modified));
     }
-    let (text, caret, replies, border_color, footer) = match &placed.remark {
+    let (parts, border_color, footer) = match &placed.remark {
         Remark::Draft(draft) => (
-            &draft.input.text,
-            Some(draft.input.caret),
-            &draft.replies,
+            draft_parts(draft),
             t.accent,
             hint_spans(&[
                 Hint {
@@ -459,6 +593,10 @@ pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<
                         action: "edit",
                     },
                     Hint {
+                        key: "R",
+                        action: "reply",
+                    },
+                    Hint {
                         key: "r",
                         action: toggle,
                     },
@@ -469,18 +607,20 @@ pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<
                 ]),
                 RowState::Plain => Vec::new(),
             };
-            (&comment.text, None, &comment.replies, t.dim, footer)
+            let parts = comment_parts(&comment.text, None, &comment.replies);
+            (parts, t.dim, footer)
         }
     };
 
     let inner = inner_width(columns);
     let mut lines = vec![Line::from(border(&TOP, title, LabelSide::Left, inner))];
-    lines.extend(body(text, caret, columns));
-    for reply in replies {
-        let title = vec![label("reply", t.dim)];
-        let divider = border(&DIVIDER, title, LabelSide::Left, inner);
-        lines.push(Line::from(divider));
-        lines.extend(body(&reply.text, None, columns));
+    for part in parts {
+        if let Some(author) = part.label {
+            let title = vec![label(author, t.dim)];
+            let divider = border(&DIVIDER, title, LabelSide::Left, inner);
+            lines.push(Line::from(divider));
+        }
+        lines.extend(body(part.text, part.caret, columns));
     }
     lines.push(Line::from(border(&BOTTOM, footer, LabelSide::Right, inner)));
 
@@ -573,6 +713,21 @@ impl Store {
                     None => comments.push(comment),
                 },
             )?;
+        Ok(updated.comments)
+    }
+
+    /// Adds a reply to the comment `to`, which reopens it. If that was deleted
+    /// meanwhile, it comes back. Returns all comments there are then.
+    pub fn reply(&self, to: Comment, reply: Reply) -> io::Result<Vec<Comment>> {
+        let updated = self.update(|comments| {
+            let at = comments.iter().position(|c| c.id == to.id);
+            let at = at.unwrap_or_else(|| {
+                comments.push(to);
+                comments.len() - 1
+            });
+            comments[at].replies.push(reply);
+            comments[at].status = Status::Open;
+        })?;
         Ok(updated.comments)
     }
 
@@ -813,7 +968,11 @@ fn entry(comment: &Comment, line: usize, notes: &[String]) -> String {
     for reply in &comment.replies {
         // Quoted, so that nothing in it passes for another comment.
         let quoted: Vec<String> = reply.text.lines().map(|l| format!("> {l}")).collect();
-        let _ = write!(out, "\nReply:\n\n{}\n", quoted.join("\n"));
+        let from = match reply.author {
+            Author::Agent => "agent",
+            Author::Reviewer => "reviewer",
+        };
+        let _ = write!(out, "\nReply from the {from}:\n\n{}\n", quoted.join("\n"));
     }
     out
 }
@@ -920,13 +1079,16 @@ mod tests {
         let old = comment("old");
         let mut draft = Draft::edit(&old);
         draft.input.insert(" and new \n");
-        let new = draft.finish().unwrap();
+        let Outcome::Put(new) = draft.finish() else {
+            panic!("a comment");
+        };
         assert_eq!(new.text, "old and new");
         assert_eq!((new.id, &new.subject), (old.id, &old.subject));
 
-        let mut empty = Draft::new(old.subject);
+        let mut empty = Draft::new(old.subject.clone());
         empty.input.insert("  \n");
-        assert_eq!(empty.finish(), None);
+        assert_eq!(empty.finish(), Outcome::Remove);
+        assert_eq!(Draft::reply(&old).finish(), Outcome::Nothing);
     }
 
     #[test]
@@ -972,6 +1134,7 @@ mod tests {
         store.put(old.clone()).unwrap();
         let draft = Draft::edit(&old);
         let reply = Reply {
+            author: Author::Agent,
             text: "because".into(),
         };
         store
@@ -982,15 +1145,54 @@ mod tests {
             .unwrap();
 
         // Saved as it was: still resolved.
-        let saved = store.put(draft.finish().unwrap()).unwrap();
+        let put = |draft: &Draft| match draft.finish() {
+            Outcome::Put(comment) => store.put(comment).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let saved = put(&draft);
         assert_eq!(saved[0].status, Status::Resolved);
         assert_eq!(saved[0].replies, std::slice::from_ref(&reply));
 
         let mut draft = draft;
         draft.input.insert(" Really?");
-        let saved = store.put(draft.finish().unwrap()).unwrap();
+        let saved = put(&draft);
         assert_eq!(saved[0].status, Status::Open);
         assert_eq!(saved[0].replies, [reply]);
+    }
+
+    #[test]
+    fn reply_reopens_a_comment_and_brings_back_a_deleted_one() {
+        let dir = TempDir::new("reviewer-reply");
+        let store = Store::new(dir.path());
+        let mut old = comment("why?");
+        old.status = Status::Resolved;
+        store.put(old.clone()).unwrap();
+        let reply = Reply {
+            author: Author::Reviewer,
+            text: "still why?".into(),
+        };
+        let saved = store.reply(old.clone(), reply.clone()).unwrap();
+        assert_eq!(saved[0].status, Status::Open);
+        assert_eq!(saved[0].replies, std::slice::from_ref(&reply));
+
+        store.remove(old.id).unwrap();
+        let saved = store.reply(old, reply.clone()).unwrap();
+        assert_eq!(saved[0].replies, [reply]);
+    }
+
+    #[test]
+    fn caret_of_a_reply_is_below_what_it_answers() {
+        let mut old = comment("one two three");
+        old.replies.push(Reply {
+            author: Author::Agent,
+            text: "four".into(),
+        });
+        let draft = Draft::reply(&old);
+        let rows = boxed(Remark::Draft(Box::new(draft.clone())), 20);
+        // Border, two rows of text, divider, reply, divider, then the caret.
+        assert_eq!(caret_row(&draft, 20), 6);
+        assert!(rows[5].contains("you"), "{rows:#?}");
+        assert_eq!(rows.len(), 8, "{rows:#?}");
     }
 
     #[test]
@@ -998,12 +1200,13 @@ mod tests {
         let mut c = comment("why?");
         c.status = Status::Resolved;
         c.replies.push(Reply {
+            author: Author::Agent,
             text: "because".into(),
         });
         let rows = boxed(Remark::Comment(Box::new(c)), 30);
         assert_eq!(rows.len(), 5, "{rows:#?}");
         assert!(rows[0].contains("resolved"), "{rows:#?}");
-        assert!(rows[2].contains("├─ reply ─"), "{rows:#?}");
+        assert!(rows[2].contains("├─ agent ─"), "{rows:#?}");
         assert!(rows[3].contains("because"), "{rows:#?}");
         let widths: Vec<usize> = rows.iter().map(|r| Line::raw(r.as_str()).width()).collect();
         assert!(widths.iter().all(|w| *w == widths[0]), "{rows:#?}");

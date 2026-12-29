@@ -38,7 +38,7 @@ mod testing;
 mod theme;
 mod watch;
 mod wrap;
-use comment::{Comment, CommentId, Draft, Export, Remark, Reply, Status, Subject};
+use comment::{Author, Comment, CommentId, Draft, Export, Outcome, Remark, Reply, Status, Subject};
 use status::fetch_git_state;
 
 // ---------------------------------------------------------------------------
@@ -344,7 +344,10 @@ pub(crate) fn run_git(args: &[&str]) -> Option<String> {
 }
 
 /// The rows of a file's diff, with its comments and the `draft` being written.
-fn render_diff(app: &App, file: &ChangedFile, draft: Option<Draft>) -> Vec<diff::DiffRow> {
+fn render_diff(app: &App, file: &ChangedFile, mut draft: Option<Draft>) -> Vec<diff::DiffRow> {
+    if let Some(draft) = &mut draft {
+        draft.refresh(&app.comments);
+    }
     let none = BTreeSet::new();
     let id = file.id();
     let revealed = app.expansions.get(&id).unwrap_or(&none);
@@ -1002,7 +1005,10 @@ fn read_reply(text: &str) -> io::Result<Reply> {
     if text.is_empty() {
         return Err(io::Error::other("the text is empty"));
     }
-    Ok(Reply { text })
+    Ok(Reply {
+        author: Author::Agent,
+        text,
+    })
 }
 
 fn answer_comment(store: &comment::Store, answer: Answer) -> io::Result<()> {
@@ -1337,6 +1343,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
                 KeyCode::Char('c') => start_draft(app),
                 KeyCode::Char('d') => delete_comment_at_cursor(app),
                 KeyCode::Char('r') => toggle_resolved_at_cursor(app),
+                KeyCode::Char('R') => start_reply(app),
                 KeyCode::Char('y') => copy_comments(app),
 
                 // Expand the collapsed region under the cursor
@@ -1431,7 +1438,7 @@ fn save_failed(e: &io::Error) -> Notice {
     Notice::Failed(format!("can't save comments: {e}"))
 }
 
-/// The comment being written, if any.
+/// The comment or reply being written, if any.
 fn open_draft(app: &mut App) -> Option<&mut Draft> {
     match &mut app.view {
         AppView::Diff(view) => view.draft_mut(),
@@ -1460,15 +1467,27 @@ fn start_draft(app: &mut App) {
     }
 }
 
-/// Saves the comment being written. It stays open if that fails.
+/// Starts a reply to the comment at the cursor.
+fn start_reply(app: &mut App) {
+    let AppView::Diff(view) = &app.view else {
+        return;
+    };
+    match view.comment_at_cursor().map(Draft::reply) {
+        Some(draft) => rerender(app, Some(draft)),
+        None => app.notice = Some(Notice::Hint("move to a comment to reply to it".into())),
+    }
+}
+
+/// Saves the comment or reply being written. It stays open if that fails.
 fn save_draft(app: &mut App) {
     let Some(draft) = open_draft(app).cloned() else {
         return;
     };
-    // Clearing the text of a comment deletes it.
     let saved = match draft.finish() {
-        Some(comment) => app.comment_store.put(comment),
-        None => app.comment_store.remove(draft.id),
+        Outcome::Put(comment) => app.comment_store.put(comment),
+        Outcome::Remove => app.comment_store.remove(draft.id),
+        Outcome::Reply { to, reply } => app.comment_store.reply(to, reply),
+        Outcome::Nothing => return close_draft(app),
     };
     match saved {
         Ok(comments) => {
@@ -1877,6 +1896,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> KeyAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::comment::Purpose;
     use crate::testing::TempDir;
 
     fn file(path: &str, change: fn(Edit) -> Change) -> ChangedFile {
@@ -2143,6 +2163,41 @@ mod tests {
         type_text(&mut app, "d");
         assert_eq!(at_cursor(&app), "two!");
         assert_eq!(app.comments, vec![]);
+    }
+
+    #[test]
+    fn reply_is_written_under_a_comment() {
+        let dir = TempDir::new("reply");
+        let mut app = app(&dir);
+        open_with_draft(&mut app);
+        type_text(&mut app, "why?");
+        handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        type_text(&mut app, "rR");
+        // One from a tool arrives while the reviewer is typing.
+        let id = app.comments[0].id.to_string();
+        let change = AnswerChange::Reply(read_reply("because").unwrap());
+        answer_comment(&app.comment_store, Answer { id, change }).unwrap();
+        show_state(&mut app, two_files());
+        let shown = open_draft(&mut app).map(|draft| match &draft.purpose {
+            Purpose::Reply { to } => to.replies.len(),
+            Purpose::Comment { .. } => 0,
+        });
+        assert_eq!(shown, Some(1));
+        type_text(&mut app, "but why?");
+        handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+
+        let comment = &app.comments[0];
+        assert_eq!(
+            (comment.text.as_str(), comment.status),
+            ("why?", Status::Open)
+        );
+        let replies: Vec<(Author, &str)> = comment
+            .replies
+            .iter()
+            .map(|r| (r.author, r.text.as_str()))
+            .collect();
+        let expected = [(Author::Agent, "because"), (Author::Reviewer, "but why?")];
+        assert_eq!(replies, expected);
     }
 
     #[test]

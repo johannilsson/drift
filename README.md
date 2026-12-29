@@ -21,7 +21,7 @@ drift
 
 Comment on lines of a diff before you push it, then hand the comments to an AI coding tool, or work through them yourself.
 
-Press `c` on a line of code in the diff view to write a comment on it. `Enter` saves it, `Alt+Enter` or `Ctrl+j` starts a new line, and `Esc` or `Ctrl+c` cancels. The comment then shows under its line. Press `c` again to edit it, `r` to resolve or reopen it, or `d` to delete it. Saving it without any text deletes it too.
+Press `c` on a line of code in the diff view to write a comment on it. `Enter` saves it, `Alt+Enter` or `Ctrl+j` starts a new line, and `Esc` or `Ctrl+c` cancels. The comment then shows under its line. Press `c` again to edit it, `R` to reply to it, `r` to resolve or reopen it, or `d` to delete it. Saving it without any text deletes it too.
 
 To hand the comments over, press `y` to copy the open ones as markdown, or let the tool read them itself:
 
@@ -39,7 +39,7 @@ drift comments resolve 1a2b3c4d "Renamed it."  # the text is optional
 drift comments reopen 1a2b3c4d
 ```
 
-A text of `-` is read from standard input. The markdown ends with these instructions, so pasting it is enough for the tool to know how to answer. Replies show under their comment in the diff as they come in. A resolved comment stays there, marked as such, until you delete or clear it. Editing its text reopens it.
+A text of `-` is read from standard input. The markdown ends with these instructions, so pasting it is enough for the tool to know how to answer. Replies show under their comment in the diff as they come in, marked `agent`. Press `R` on a comment to answer back; your replies are marked `you`, and the markdown says which are whose. A resolved comment stays in the diff, marked as such, until you delete or clear it. Replying to it or editing its text reopens it.
 
 A comment follows its line when the code around it moves, and its file when that is staged, unstaged or, if it is already committed, renamed with `git mv`. drift finds the line by its text and, if the file has more lines like it, by just as much of the code around it as tells them apart. If any of that was edited, or is no longer in one place only, the comment stays near its old place and is marked `line changed since`. It then may still be right, but check it before you act on it.
 
@@ -86,6 +86,7 @@ Pick a color theme with `--theme <name>`, or set `DRIFT_THEME` in your shell pro
 | `J` / `K` | on an expand bar: show 20 more lines down / up |
 | `x` | collapse everything back to the default context |
 | `c` | comment on the line, or edit its comment |
+| `R` | reply to the comment |
 | `r` | resolve the comment, or reopen it |
 | `d` | delete the comment |
 | `n` / `N` | jump to next/previous comment |

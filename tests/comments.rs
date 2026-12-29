@@ -270,7 +270,7 @@ fn comment_is_answered_and_resolved_by_its_id() {
     print(&["comments", "reply", id, "## not a heading\nsecond"]);
     let text = print(&["comments"]);
     assert!(
-        text.contains("Reply:\n\n> ## not a heading\n> second\n"),
+        text.contains("Reply from the agent:\n\n> ## not a heading\n> second\n"),
         "{text}"
     );
 
