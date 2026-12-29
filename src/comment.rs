@@ -11,6 +11,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -90,6 +91,9 @@ pub struct Comment {
     pub id: CommentId,
     pub subject: Subject,
     pub text: String,
+    /// `None` if it was written before times were kept, or the clock can't tell.
+    #[serde(default)]
+    pub written: Option<Timestamp>,
     /// Absent in files written before comments had replies.
     #[serde(default)]
     pub replies: Vec<Reply>,
@@ -104,6 +108,39 @@ pub struct Reply {
     #[serde(default)]
     pub author: Author,
     pub text: String,
+    /// `None` as for a comment.
+    #[serde(default)]
+    pub written: Option<Timestamp>,
+}
+
+/// A moment, in seconds since 1970.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timestamp(u64);
+
+impl Timestamp {
+    /// `None` if the clock is set to before 1970.
+    pub fn now() -> Option<Self> {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        Some(Timestamp(since.as_secs()))
+    }
+
+    /// How long before `now` this was, such as `5m`.
+    fn age(self, now: Timestamp) -> String {
+        const MINUTE: u64 = 60;
+        const HOUR: u64 = 60 * MINUTE;
+        const DAY: u64 = 24 * HOUR;
+        match now.0.saturating_sub(self.0) {
+            seconds if seconds < MINUTE => "now".into(),
+            seconds if seconds < HOUR => format!("{}m", seconds / MINUTE),
+            seconds if seconds < DAY => format!("{}h", seconds / HOUR),
+            seconds => format!("{}d", seconds / DAY),
+        }
+    }
+}
+
+/// The age of what was written at `written`, if both times are known.
+fn age_of(written: Option<Timestamp>, now: Option<Timestamp>) -> Option<String> {
+    Some(written?.age(now?))
 }
 
 /// Who wrote a reply.
@@ -148,10 +185,12 @@ pub struct Draft {
 /// What the text of a draft becomes.
 #[derive(Debug, Clone)]
 pub enum Purpose {
-    /// The text of a comment, with the replies it has shown below.
-    Comment { replies: Vec<Reply> },
+    /// The text of a new comment.
+    New,
+    /// The new text of a comment, shown above the replies it has.
+    Edit(Box<Comment>),
     /// A reply, shown below what it answers.
-    Reply { to: Box<Comment> },
+    Reply(Box<Comment>),
 }
 
 /// What saving a draft does.
@@ -175,9 +214,7 @@ impl Draft {
             id: CommentId::random(),
             subject,
             input: Input::default(),
-            purpose: Purpose::Comment {
-                replies: Vec::new(),
-            },
+            purpose: Purpose::New,
         }
     }
 
@@ -186,9 +223,7 @@ impl Draft {
             id: comment.id,
             subject: comment.subject.clone(),
             input: Input::new(comment.text.clone()),
-            purpose: Purpose::Comment {
-                replies: comment.replies.clone(),
-            },
+            purpose: Purpose::Edit(Box::new(comment.clone())),
         }
     }
 
@@ -197,9 +232,7 @@ impl Draft {
             id: comment.id,
             subject: comment.subject.clone(),
             input: Input::default(),
-            purpose: Purpose::Reply {
-                to: Box::new(comment.clone()),
-            },
+            purpose: Purpose::Reply(Box::new(comment.clone())),
         }
     }
 
@@ -209,24 +242,29 @@ impl Draft {
             return;
         };
         match &mut self.purpose {
-            Purpose::Comment { replies } => replies.clone_from(&now.replies),
-            Purpose::Reply { to } => to.as_mut().clone_from(now),
+            Purpose::New => {}
+            Purpose::Edit(old) | Purpose::Reply(old) => old.as_mut().clone_from(now),
         }
     }
 
     pub fn finish(&self) -> Outcome {
         let text = self.input.text.trim().to_string();
-        match &self.purpose {
-            Purpose::Comment { .. } if text.is_empty() => Outcome::Remove,
-            Purpose::Comment { replies } => Outcome::Put(Comment {
+        let comment = |text, written, replies| {
+            Outcome::Put(Comment {
                 id: self.id,
                 subject: self.subject.clone(),
                 text,
-                replies: replies.clone(),
+                written,
+                replies,
                 status: Status::Open,
-            }),
-            Purpose::Reply { .. } if text.is_empty() => Outcome::Nothing,
-            Purpose::Reply { to } => Outcome::Reply {
+            })
+        };
+        match &self.purpose {
+            Purpose::New | Purpose::Edit(_) if text.is_empty() => Outcome::Remove,
+            Purpose::New => comment(text, Timestamp::now(), Vec::new()),
+            Purpose::Edit(old) => comment(text, old.written, old.replies.clone()),
+            Purpose::Reply(_) if text.is_empty() => Outcome::Nothing,
+            Purpose::Reply(to) => Outcome::Reply {
                 to: Comment {
                     subject: self.subject.clone(),
                     ..(**to).clone()
@@ -234,6 +272,7 @@ impl Draft {
                 reply: Reply {
                     author: Author::Reviewer,
                     text,
+                    written: Timestamp::now(),
                 },
             },
         }
@@ -525,16 +564,26 @@ fn caret_in(rows: &[Range<usize>], caret: usize) -> usize {
 
 /// A part of a box: its text, under a divider if it is a reply.
 struct Part<'a> {
-    label: Option<&'a str>,
+    /// Set for a reply.
+    heading: Option<Heading<'a>>,
     text: &'a str,
     /// Set in the part being written.
     caret: Option<usize>,
 }
 
+/// What a reply's divider says.
+struct Heading<'a> {
+    author: &'a str,
+    written: Option<Timestamp>,
+}
+
 impl<'a> Part<'a> {
     fn reply(reply: &'a Reply) -> Self {
         Part {
-            label: Some(author_label(&reply.author)),
+            heading: Some(Heading {
+                author: author_label(&reply.author),
+                written: reply.written,
+            }),
             text: &reply.text,
             caret: None,
         }
@@ -552,7 +601,7 @@ fn author_label(author: &Author) -> &str {
 /// The parts of a comment's box: its text, then the replies.
 fn comment_parts<'a>(text: &'a str, caret: Option<usize>, replies: &'a [Reply]) -> Vec<Part<'a>> {
     let first = Part {
-        label: None,
+        heading: None,
         text,
         caret,
     };
@@ -564,11 +613,15 @@ fn comment_parts<'a>(text: &'a str, caret: Option<usize>, replies: &'a [Reply]) 
 fn draft_parts(draft: &Draft) -> Vec<Part<'_>> {
     let (text, caret) = (&draft.input.text, Some(draft.input.caret));
     match &draft.purpose {
-        Purpose::Comment { replies } => comment_parts(text, caret, replies),
-        Purpose::Reply { to } => {
+        Purpose::New => comment_parts(text, caret, &[]),
+        Purpose::Edit(old) => comment_parts(text, caret, &old.replies),
+        Purpose::Reply(to) => {
             let mut parts = comment_parts(&to.text, None, &to.replies);
             parts.push(Part {
-                label: Some(author_label(&Author::Reviewer)),
+                heading: Some(Heading {
+                    author: author_label(&Author::Reviewer),
+                    written: None,
+                }),
                 text,
                 caret,
             });
@@ -577,12 +630,34 @@ fn draft_parts(draft: &Draft) -> Vec<Part<'_>> {
     }
 }
 
+/// A box's label: the author, how old it is, and `notes`. The age goes if there
+/// is no room for it, as the notes matter more.
+fn heading(
+    author: Span<'static>,
+    age: Option<String>,
+    notes: Vec<Span<'static>>,
+    inner: usize,
+) -> Vec<Span<'static>> {
+    let mut spans = vec![author];
+    spans.extend(notes);
+    if let Some(age) = age {
+        let style = Style::default().fg(theme::current().dim);
+        let age = Span::styled(format!(" · {age}"), style);
+        // The dash and spaces around a label.
+        let used: usize = spans.iter().map(Span::width).sum();
+        if used + age.width() + 3 <= inner {
+            spans.insert(1, age);
+        }
+    }
+    spans
+}
+
 /// The screen row of a draft's box that holds its caret.
 pub fn caret_row(draft: &Draft, columns: usize) -> usize {
     // The top border comes first.
     let mut above = 1;
     for part in draft_parts(draft) {
-        above += usize::from(part.label.is_some());
+        above += usize::from(part.heading.is_some());
         let rows = wrap_words(part.text, text_width(columns));
         match part.caret {
             Some(caret) => return above + caret_in(&rows, caret),
@@ -619,6 +694,7 @@ fn collapsed_line(
     comment: &Comment,
     state: RowState,
     columns: usize,
+    now: Option<Timestamp>,
 ) -> Line<'static> {
     let t = theme::current();
     let dim = Style::default().fg(t.dim);
@@ -638,6 +714,14 @@ fn collapsed_line(
         0 => {}
         1 => spans.push(Span::styled(" · 1 reply", dim)),
         n => spans.push(Span::styled(format!(" · {n} replies"), dim)),
+    }
+    // Of what came last.
+    let latest = comment
+        .replies
+        .last()
+        .map_or(comment.written, |r| r.written);
+    if let Some(age) = age_of(latest, now) {
+        spans.push(Span::styled(format!(" · {age}"), dim));
     }
 
     let hint = match state {
@@ -668,22 +752,34 @@ fn collapsed_line(
 
 /// The screen rows of a remark: its text and the replies to it in a box, unless
 /// it is collapsed.
-pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<Line<'static>> {
+pub fn box_lines(
+    placed: &PlacedRemark,
+    state: RowState,
+    columns: usize,
+    now: Option<Timestamp>,
+) -> Vec<Line<'static>> {
     let t = theme::current();
     let label = |text: String, color: Color| Span::styled(text, Style::default().fg(color));
 
     // Named by its author, like the replies under it.
-    let author = author_label(&Author::Reviewer);
-    let mut title = vec![label(author.into(), t.accent)];
+    let author = label(author_label(&Author::Reviewer).into(), t.accent);
+    let mut notes = Vec::new();
     if let Some(Status::Resolved) = placed.comment().map(|c| c.status) {
-        title.push(label(" · resolved".into(), t.added));
+        notes.push(label(" · resolved".into(), t.added));
     }
     if placed.placement.fit == Fit::Changed {
-        title.push(label(" · line changed since".into(), t.modified));
+        notes.push(label(" · line changed since".into(), t.modified));
     }
+    let written = match &placed.remark {
+        Remark::Comment(comment) | Remark::Collapsed(comment) => comment.written,
+        Remark::Draft(draft) => match &draft.purpose {
+            Purpose::New => None,
+            Purpose::Edit(old) | Purpose::Reply(old) => old.written,
+        },
+    };
     let (parts, border_color, footer) = match &placed.remark {
         Remark::Collapsed(comment) => {
-            return vec![collapsed_line(placed, comment, state, columns)];
+            return vec![collapsed_line(placed, comment, state, columns, now)];
         }
         Remark::Draft(draft) => (
             draft_parts(draft),
@@ -735,10 +831,12 @@ pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<
     };
 
     let inner = inner_width(columns);
+    let title = heading(author, age_of(written, now), notes, inner);
     let mut lines = vec![Line::from(border(&TOP, title, LabelSide::Left, inner))];
     for part in parts {
-        if let Some(author) = part.label {
-            let title = vec![label(author.to_string(), t.dim)];
+        if let Some(Heading { author, written }) = part.heading {
+            let author = label(author.to_string(), t.dim);
+            let title = heading(author, age_of(written, now), Vec::new(), inner);
             let divider = border(&DIVIDER, title, LabelSide::Left, inner);
             lines.push(Line::from(divider));
         }
@@ -1137,10 +1235,13 @@ mod tests {
                 },
             },
             text: text.into(),
+            written: None,
             replies: Vec::new(),
             status: Status::Open,
         }
     }
+
+    const NOW: u64 = 1_000_000;
 
     fn boxed(remark: Remark, columns: usize) -> Vec<String> {
         let placed = PlacedRemark {
@@ -1150,7 +1251,7 @@ mod tests {
                 fit: Fit::Same,
             },
         };
-        box_lines(&placed, RowState::Plain, columns)
+        box_lines(&placed, RowState::Plain, columns, Some(Timestamp(NOW)))
             .iter()
             .map(ToString::to_string)
             .collect()
@@ -1260,6 +1361,7 @@ mod tests {
         let reply = Reply {
             author: Author::Agent,
             text: "because".into(),
+            written: None,
         };
         store
             .update(|comments| {
@@ -1294,6 +1396,7 @@ mod tests {
         let reply = Reply {
             author: Author::Reviewer,
             text: "still why?".into(),
+            written: None,
         };
         let saved = store.reply(old.clone(), reply.clone()).unwrap();
         assert_eq!(saved[0].status, Status::Open);
@@ -1310,6 +1413,7 @@ mod tests {
         old.replies.push(Reply {
             author: Author::Agent,
             text: "four".into(),
+            written: None,
         });
         let draft = Draft::reply(&old);
         let rows = boxed(Remark::Draft(Box::new(draft.clone())), 20);
@@ -1326,6 +1430,7 @@ mod tests {
         c.replies.push(Reply {
             author: Author::Agent,
             text: "because".into(),
+            written: None,
         });
         let rows = boxed(Remark::Comment(Box::new(c)), 30);
         assert_eq!(rows.len(), 5, "{rows:#?}");
@@ -1347,6 +1452,7 @@ mod tests {
         c.replies.push(Reply {
             author: Author::Agent,
             text: "because".into(),
+            written: None,
         });
         assert_eq!(folds.of(&c), Fold::Expanded);
         c.status = Status::Resolved;
@@ -1368,6 +1474,37 @@ mod tests {
         let rows = boxed(Remark::Collapsed(Box::new(comment(text))), 40);
         assert!(rows[0].contains("▸ you  a comment"), "{rows:#?}");
         assert!(rows[0].ends_with('…'), "{rows:#?}");
+    }
+
+    #[test]
+    fn ages_are_short() {
+        let age = |seconds| Timestamp(NOW - seconds).age(Timestamp(NOW));
+        let ages = [0, 59, 60, 3599, 3600, 86_399, 86_400, 900_000].map(age);
+        let expected = ["now", "now", "1m", "59m", "1h", "23h", "1d", "10d"];
+        assert_eq!(ages, expected);
+        // Written by a clock that was ahead.
+        assert_eq!(Timestamp(NOW + 100).age(Timestamp(NOW)), "now");
+    }
+
+    #[test]
+    fn boxes_show_ages() {
+        let mut c = comment("why?");
+        c.written = Some(Timestamp(NOW - 7200));
+        c.replies.push(Reply {
+            author: Author::Agent,
+            text: "because".into(),
+            written: Some(Timestamp(NOW - 120)),
+        });
+        let rows = boxed(Remark::Comment(Box::new(c.clone())), 40);
+        assert!(rows[0].contains("you · 2h ─"), "{rows:#?}");
+        assert!(rows[2].contains("agent · 2m ─"), "{rows:#?}");
+        let row = boxed(Remark::Collapsed(Box::new(c.clone())), 60);
+        assert!(row[0].contains("1 reply · 2m  why?"), "{row:#?}");
+
+        // The age goes before what became of the comment does.
+        c.status = Status::Resolved;
+        let rows = boxed(Remark::Comment(Box::new(c)), 26);
+        assert!(rows[0].contains("you · resolved ─"), "{rows:#?}");
     }
 
     #[test]

@@ -39,7 +39,8 @@ mod theme;
 mod watch;
 mod wrap;
 use comment::{
-    Author, Comment, CommentId, Draft, Export, Fold, Folds, Outcome, Remark, Reply, Status, Subject,
+    Author, Comment, CommentId, Draft, Export, Fold, Folds, Outcome, Remark, Reply, Status,
+    Subject, Timestamp,
 };
 use status::fetch_git_state;
 
@@ -662,6 +663,8 @@ struct RowSpace {
     /// Columns between the cursor mark and the scrollbar.
     columns: usize,
     long_lines: LongLines,
+    /// What the ages of comments are counted from.
+    now: Option<Timestamp>,
 }
 
 /// Screen rows of one diff row.
@@ -674,7 +677,9 @@ fn diff_row_lines(row: &diff::DiffRow, state: RowState, space: RowSpace) -> Vec<
                 LongLines::Cut => vec![line.clone()],
             }
         }
-        diff::DiffRow::Remark(placed) => comment::box_lines(placed, state, space.columns),
+        diff::DiffRow::Remark(placed) => {
+            comment::box_lines(placed, state, space.columns, space.now)
+        }
     }
 }
 
@@ -775,6 +780,7 @@ fn draw_diff(frame: &mut Frame, area: Rect, view: &mut DiffView, long_lines: Lon
         // Leave room for the cursor mark and the scrollbar.
         columns: width.saturating_sub(2),
         long_lines,
+        now: Timestamp::now(),
     };
     view.viewport_height = area.height as usize;
     view.offsets = RowOffsets::new(&view.rows, space);
@@ -877,6 +883,9 @@ fn open_editor(
 
     Ok(())
 }
+
+/// How often the screen is drawn when nothing happens.
+const AGE_TICK: Duration = Duration::from_secs(20);
 
 const USAGE: &str = "usage: drift [--theme <name>] [--list-themes]
        drift comments [--all | --clear]
@@ -1039,6 +1048,7 @@ fn read_reply(author: Author, text: &str) -> io::Result<Reply> {
     Ok(Reply {
         author,
         text: clean(&text)?,
+        written: Timestamp::now(),
     })
 }
 
@@ -1176,6 +1186,7 @@ fn main() -> io::Result<()> {
 
     let mut pending_refresh = false;
     let mut last_refresh = std::time::Instant::now();
+    let mut last_tick = std::time::Instant::now();
 
     draw(&mut terminal, &mut app)?;
 
@@ -1192,6 +1203,12 @@ fn main() -> io::Result<()> {
             // .gitignore may have changed, or a new ignored directory appeared.
             ignore.reload();
             refresh_state(&mut app);
+            draw(&mut terminal, &mut app)?;
+        }
+
+        // The ages of comments go up also when nothing happens.
+        if last_tick.elapsed() > AGE_TICK {
+            last_tick = std::time::Instant::now();
             draw(&mut terminal, &mut app)?;
         }
 
@@ -2247,8 +2264,8 @@ mod tests {
         answer_comment(&app.comment_store, Answer { id, change }).unwrap();
         show_state(&mut app, two_files());
         let shown = open_draft(&mut app).map(|draft| match &draft.purpose {
-            Purpose::Reply { to } => to.replies.len(),
-            Purpose::Comment { .. } => 0,
+            Purpose::Reply(to) => to.replies.len(),
+            Purpose::New | Purpose::Edit(_) => 0,
         });
         assert_eq!(shown, Some(1));
         type_text(&mut app, "but why?");
