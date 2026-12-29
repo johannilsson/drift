@@ -40,7 +40,9 @@ drift comments resolve 1a2b3c4d  # without saying anything
 drift comments reopen 1a2b3c4d
 ```
 
-A text of `-` is read from standard input. The markdown ends with these instructions, so pasting it is enough for the tool to know how to answer. Replies show under their comment in the diff as they come in, under the name given with `--author`, or else `agent`. Press `R` on a comment to answer back; your replies are marked `you`, and the markdown says which are whose. A resolved comment stays in the diff, marked as such, until you delete or clear it. Replying to it or editing its text reopens it.
+A text of `-` is read from standard input. The markdown ends with these instructions, so pasting it is enough for the tool to know how to answer. Replies show under their comment in the diff as they come in, under the name given with `--author`, or else `agent`. Press `R` on a comment to answer back; your replies are marked `you`, and the markdown says which are whose. A resolved comment stays in the diff, collapsed to one row, until you delete or clear it. Replying to it or editing its text reopens it.
+
+Press `z` to collapse a comment and its replies, or to expand it again, and `Z` to do the same for all comments. A comment you collapsed or expanded goes back to how it is shown by default when it gets a reply or is otherwise changed, so that nothing new stays out of sight. What is collapsed is not kept when you quit drift.
 
 A comment follows its line when the code around it moves, and its file when that is staged, unstaged or, if it is already committed, renamed with `git mv`. drift finds the line by its text and, if the file has more lines like it, by just as much of the code around it as tells them apart. If any of that was edited, or is no longer in one place only, the comment stays near its old place and is marked `line changed since`. It then may still be right, but check it before you act on it.
 
@@ -89,6 +91,7 @@ Pick a color theme with `--theme <name>`, or set `DRIFT_THEME` in your shell pro
 | `c` | comment on the line, or edit its comment |
 | `R` | reply to the comment |
 | `r` | resolve the comment, or reopen it |
+| `z` / `Z` | collapse or expand the comment / all comments |
 | `d` | delete the comment |
 | `n` / `N` | jump to next/previous comment |
 | `y` | copy the open comments as markdown |

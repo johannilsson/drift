@@ -4,7 +4,7 @@
 //! they outlive drift without showing up in git. Each change locks the file and
 //! reads it again, so several drifts, and `drift comments`, can share it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::hash::{BuildHasher, RandomState};
@@ -23,7 +23,7 @@ use crate::wrap::{prose_width, wrap_words};
 use crate::{ChangedFile, FileId, GitState, RowState, Section, theme};
 
 /// Tells comments apart, also those with the same text on the same line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CommentId(u64);
 
 impl CommentId {
@@ -244,15 +244,70 @@ impl Draft {
 #[derive(Debug, Clone)]
 pub enum Remark {
     Comment(Box<Comment>),
+    /// A comment and its replies on one row.
+    Collapsed(Box<Comment>),
     Draft(Box<Draft>),
 }
 
 impl Remark {
     pub fn anchor(&self) -> &Anchor {
         match self {
-            Remark::Comment(comment) => &comment.subject.anchor,
+            Remark::Comment(comment) | Remark::Collapsed(comment) => &comment.subject.anchor,
             Remark::Draft(draft) => &draft.subject.anchor,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Folding
+// ---------------------------------------------------------------------------
+
+/// Whether a comment's box is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fold {
+    Collapsed,
+    Expanded,
+}
+
+impl Fold {
+    pub fn toggled(self) -> Self {
+        match self {
+            Fold::Collapsed => Fold::Expanded,
+            Fold::Expanded => Fold::Collapsed,
+        }
+    }
+}
+
+/// A fold the reviewer chose, and the comment as it was then.
+#[derive(Debug)]
+struct Chosen {
+    fold: Fold,
+    of: Comment,
+}
+
+/// Which comments are collapsed. Resolved ones are unless chosen otherwise, and
+/// a choice lasts until the comment's text, replies or status change, so that
+/// nothing new stays out of sight.
+#[derive(Debug, Default)]
+pub struct Folds(HashMap<CommentId, Chosen>);
+
+impl Folds {
+    pub fn of(&self, comment: &Comment) -> Fold {
+        let chosen = self.0.get(&comment.id).filter(|chosen| {
+            let then = &chosen.of;
+            (&then.text, &then.replies, then.status)
+                == (&comment.text, &comment.replies, comment.status)
+        });
+        match (chosen, comment.status) {
+            (Some(chosen), _) => chosen.fold,
+            (None, Status::Open) => Fold::Expanded,
+            (None, Status::Resolved) => Fold::Collapsed,
+        }
+    }
+
+    pub fn set(&mut self, comment: &Comment, fold: Fold) {
+        let of = comment.clone();
+        self.0.insert(comment.id, Chosen { fold, of });
     }
 }
 
@@ -557,7 +612,62 @@ fn body(text: &str, caret: Option<usize>, columns: usize) -> Vec<Line<'static>> 
     lines
 }
 
-/// The screen rows of a remark: its text and the replies to it in a box.
+/// The one row of a collapsed comment: who wrote it, what became of it and how
+/// its text starts.
+fn collapsed_line(
+    placed: &PlacedRemark,
+    comment: &Comment,
+    state: RowState,
+    columns: usize,
+) -> Line<'static> {
+    let t = theme::current();
+    let dim = Style::default().fg(t.dim);
+    let author = author_label(&Author::Reviewer);
+    let mut spans = vec![Span::styled(
+        format!("{}▸ {author}", " ".repeat(INDENT)),
+        Style::default().fg(t.accent),
+    )];
+    if comment.status == Status::Resolved {
+        spans.push(Span::styled(" · resolved", Style::default().fg(t.added)));
+    }
+    if placed.placement.fit == Fit::Changed {
+        let style = Style::default().fg(t.modified);
+        spans.push(Span::styled(" · line changed since", style));
+    }
+    match comment.replies.len() {
+        0 => {}
+        1 => spans.push(Span::styled(" · 1 reply", dim)),
+        n => spans.push(Span::styled(format!(" · {n} replies"), dim)),
+    }
+
+    let hint = match state {
+        RowState::UnderCursor => {
+            let mut hint = vec![Span::raw("  ")];
+            hint.extend(hint_spans(&[Hint {
+                key: "z",
+                action: "expand",
+            }]));
+            hint
+        }
+        RowState::Plain => Vec::new(),
+    };
+    // Two spaces before the text, and a column for the ellipsis.
+    let used: usize = spans.iter().chain(&hint).map(Span::width).sum();
+    let room = columns.saturating_sub(used + 3);
+    if room > 0 {
+        let rows = wrap_words(&comment.text, room);
+        let mut start = comment.text[rows[0].clone()].trim_end().to_string();
+        if rows.len() > 1 {
+            start.push('…');
+        }
+        spans.push(Span::styled(format!("  {start}"), dim));
+    }
+    spans.extend(hint);
+    Line::from(spans)
+}
+
+/// The screen rows of a remark: its text and the replies to it in a box, unless
+/// it is collapsed.
 pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<Line<'static>> {
     let t = theme::current();
     let label = |text: String, color: Color| Span::styled(text, Style::default().fg(color));
@@ -572,6 +682,9 @@ pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<
         title.push(label(" · line changed since".into(), t.modified));
     }
     let (parts, border_color, footer) = match &placed.remark {
+        Remark::Collapsed(comment) => {
+            return vec![collapsed_line(placed, comment, state, columns)];
+        }
         Remark::Draft(draft) => (
             draft_parts(draft),
             t.accent,
@@ -604,6 +717,10 @@ pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<
                     Hint {
                         key: "r",
                         action: toggle,
+                    },
+                    Hint {
+                        key: "z",
+                        action: "collapse",
                     },
                     Hint {
                         key: "d",
@@ -1217,6 +1334,40 @@ mod tests {
         assert!(rows[3].contains("because"), "{rows:#?}");
         let widths: Vec<usize> = rows.iter().map(|r| Line::raw(r.as_str()).width()).collect();
         assert!(widths.iter().all(|w| *w == widths[0]), "{rows:#?}");
+    }
+
+    #[test]
+    fn resolved_is_collapsed_until_chosen_otherwise() {
+        let mut c = comment("why?");
+        let mut folds = Folds::default();
+        assert_eq!(folds.of(&c), Fold::Expanded);
+        folds.set(&c, Fold::Collapsed);
+        assert_eq!(folds.of(&c), Fold::Collapsed);
+        // Something new is shown.
+        c.replies.push(Reply {
+            author: Author::Agent,
+            text: "because".into(),
+        });
+        assert_eq!(folds.of(&c), Fold::Expanded);
+        c.status = Status::Resolved;
+        assert_eq!(folds.of(&c), Fold::Collapsed);
+        folds.set(&c, Fold::Expanded);
+        assert_eq!(folds.of(&c), Fold::Expanded);
+    }
+
+    #[test]
+    fn collapsed_comment_takes_one_row() {
+        let text = "a comment that is too long for one row, 你好\nand a second line";
+        for columns in [4, 20, 40, 200] {
+            let rows = boxed(Remark::Collapsed(Box::new(comment(text))), columns);
+            assert_eq!(rows.len(), 1, "{rows:#?}");
+            let width = Line::raw(rows[0].as_str()).width();
+            // Narrower than its label, the screen cuts it off.
+            assert!(width <= columns.max(9), "{rows:#?}");
+        }
+        let rows = boxed(Remark::Collapsed(Box::new(comment(text))), 40);
+        assert!(rows[0].contains("▸ you  a comment"), "{rows:#?}");
+        assert!(rows[0].ends_with('…'), "{rows:#?}");
     }
 
     #[test]

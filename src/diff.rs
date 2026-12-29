@@ -135,7 +135,7 @@ impl PlacedRemark {
     /// `None` for a draft.
     pub fn comment(&self) -> Option<&Comment> {
         match &self.remark {
-            Remark::Comment(comment) => Some(comment),
+            Remark::Comment(comment) | Remark::Collapsed(comment) => Some(comment),
             Remark::Draft(_) => None,
         }
     }
@@ -143,7 +143,7 @@ impl PlacedRemark {
     /// `None` for a saved comment.
     pub fn draft(&self) -> Option<&Draft> {
         match &self.remark {
-            Remark::Comment(_) => None,
+            Remark::Comment(_) | Remark::Collapsed(_) => None,
             Remark::Draft(draft) => Some(draft),
         }
     }
@@ -196,7 +196,7 @@ impl DiffRow {
         match self {
             DiffRow::Remark(placed) => match &mut placed.remark {
                 Remark::Draft(draft) => Some(draft),
-                Remark::Comment(_) => None,
+                Remark::Comment(_) | Remark::Collapsed(_) => None,
             },
             DiffRow::Line { .. } | DiffRow::Code { .. } | DiffRow::Gap { .. } => None,
         }

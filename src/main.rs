@@ -38,7 +38,9 @@ mod testing;
 mod theme;
 mod watch;
 mod wrap;
-use comment::{Author, Comment, CommentId, Draft, Export, Outcome, Remark, Reply, Status, Subject};
+use comment::{
+    Author, Comment, CommentId, Draft, Export, Fold, Folds, Outcome, Remark, Reply, Status, Subject,
+};
 use status::fetch_git_state;
 
 // ---------------------------------------------------------------------------
@@ -322,6 +324,7 @@ struct App {
     view: AppView,
     long_lines: LongLines,
     expansions: Expansions,
+    folds: Folds,
     comments: Vec<Comment>,
     comment_store: comment::Store,
     /// Shown until the next key.
@@ -355,7 +358,10 @@ fn render_diff(app: &App, file: &ChangedFile, mut draft: Option<Draft>) -> Vec<d
     // A draft goes last, so that it is right under what was there already.
     let remarks = comment::on_file(&app.comments, &id)
         .filter(|c| Some(c.id) != edited)
-        .map(|c| Remark::Comment(Box::new(c.clone())))
+        .map(|c| match app.folds.of(c) {
+            Fold::Expanded => Remark::Comment(Box::new(c.clone())),
+            Fold::Collapsed => Remark::Collapsed(Box::new(c.clone())),
+        })
         .chain(draft.map(|draft| Remark::Draft(Box::new(draft))))
         .collect();
     diff::render(file, revealed, remarks)
@@ -1127,6 +1133,7 @@ fn main() -> io::Result<()> {
         view: AppView::List,
         long_lines: LongLines::Wrap,
         expansions: HashMap::new(),
+        folds: Folds::default(),
         comments: Vec::new(),
         comment_store,
         notice: None,
@@ -1369,6 +1376,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
                 KeyCode::Char('d') => delete_comment_at_cursor(app),
                 KeyCode::Char('r') => toggle_resolved_at_cursor(app),
                 KeyCode::Char('R') => start_reply(app),
+                KeyCode::Char('z') => toggle_fold_at_cursor(app),
+                KeyCode::Char('Z') => toggle_all_folds(app),
                 KeyCode::Char('y') => copy_comments(app),
 
                 // Expand the collapsed region under the cursor
@@ -1585,6 +1594,39 @@ fn toggle_resolved_at_cursor(app: &mut App) {
         }
     }
     close_remark(app, Some(id));
+}
+
+/// Collapses the comment at the cursor, or expands it.
+fn toggle_fold_at_cursor(app: &mut App) {
+    let AppView::Diff(view) = &app.view else {
+        return;
+    };
+    let Some(comment) = view.comment_at_cursor() else {
+        app.notice = Some(Notice::Hint("move to a comment to collapse it".into()));
+        return;
+    };
+    let id = comment.id;
+    let fold = app.folds.of(comment).toggled();
+    app.folds.set(comment, fold);
+    close_remark(app, Some(id));
+}
+
+/// Collapses all comments, or expands them if they all are collapsed.
+fn toggle_all_folds(app: &mut App) {
+    let AppView::Diff(view) = &app.view else {
+        return;
+    };
+    let at_cursor = view.comment_at_cursor().map(|comment| comment.id);
+    let mut comments = app.comments.iter();
+    let fold = if comments.any(|c| app.folds.of(c) == Fold::Expanded) {
+        Fold::Collapsed
+    } else {
+        Fold::Expanded
+    };
+    for comment in &app.comments {
+        app.folds.set(comment, fold);
+    }
+    close_remark(app, at_cursor);
 }
 
 /// Renders the open diff after the draft or a comment at the cursor went away,
@@ -1988,6 +2030,7 @@ mod tests {
             view: AppView::List,
             long_lines: LongLines::Wrap,
             expansions: HashMap::new(),
+            folds: Folds::default(),
             comments: Vec::new(),
             comment_store: comment::Store::new(dir.path()),
             notice: None,
@@ -2223,6 +2266,34 @@ mod tests {
             .collect();
         let expected = [(Author::Agent, "because"), (Author::Reviewer, "but why?")];
         assert_eq!(replies, expected);
+    }
+
+    #[test]
+    fn comments_collapse_and_expand() {
+        let dir = TempDir::new("fold");
+        let mut app = app(&dir);
+        open_with_draft(&mut app);
+        type_text(&mut app, "why?");
+        handle_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        let collapsed = |app: &App| match &app.view {
+            AppView::Diff(view) => view.rows[view.cursor]
+                .remark()
+                .map(|placed| matches!(placed.remark, Remark::Collapsed(_))),
+            AppView::List => None,
+        };
+        // The cursor stays on the comment through all of these.
+        for (key, expected) in [
+            ('z', true),
+            ('z', false),
+            ('Z', true),
+            ('Z', false),
+            // Resolved, then reopened.
+            ('r', true),
+            ('r', false),
+        ] {
+            type_text(&mut app, &key.to_string());
+            assert_eq!(collapsed(&app), Some(expected), "after {key}");
+        }
     }
 
     #[test]
