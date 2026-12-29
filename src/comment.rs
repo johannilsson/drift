@@ -1,12 +1,12 @@
 //! Review comments on lines of the diff.
 //!
 //! Comments are kept in a JSON file inside the repository's git directory, so
-//! they outlive drift without showing up in git. The file is read again before
-//! each change, so several drifts, and `drift comments --clear`, can share it.
+//! they outlive drift without showing up in git. Each change locks the file and
+//! reads it again, so several drifts, and `drift comments`, can share it.
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
-use std::fs;
+use std::fmt::{self, Write as _};
+use std::fs::{self, File};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::ops::Range;
@@ -29,6 +29,13 @@ pub struct CommentId(u64);
 impl CommentId {
     fn random() -> Self {
         CommentId(RandomState::new().hash_one(()))
+    }
+}
+
+/// The short form that `drift comments` prints and takes.
+impl fmt::Display for CommentId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:08x}", self.0 & 0xffff_ffff)
     }
 }
 
@@ -83,6 +90,34 @@ pub struct Comment {
     pub id: CommentId,
     pub subject: Subject,
     pub text: String,
+    /// Absent in files written before comments had replies.
+    #[serde(default)]
+    pub replies: Vec<Reply>,
+    #[serde(default)]
+    pub status: Status,
+}
+
+/// An answer to a comment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reply {
+    pub text: String,
+}
+
+/// Whether a comment still asks for something.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    #[default]
+    Open,
+    Resolved,
+}
+
+impl Status {
+    pub fn toggled(self) -> Self {
+        match self {
+            Status::Open => Status::Resolved,
+            Status::Resolved => Status::Open,
+        }
+    }
 }
 
 /// A comment being written.
@@ -92,6 +127,8 @@ pub struct Draft {
     pub id: CommentId,
     pub subject: Subject,
     pub input: Input,
+    /// To the comment being edited, shown below what is written.
+    pub replies: Vec<Reply>,
 }
 
 impl Draft {
@@ -100,6 +137,7 @@ impl Draft {
             id: CommentId::random(),
             subject,
             input: Input::default(),
+            replies: Vec::new(),
         }
     }
 
@@ -108,6 +146,7 @@ impl Draft {
             id: comment.id,
             subject: comment.subject.clone(),
             input: Input::new(comment.text.clone()),
+            replies: comment.replies.clone(),
         }
     }
 
@@ -118,6 +157,8 @@ impl Draft {
             id: self.id,
             subject: self.subject.clone(),
             text: text.to_string(),
+            replies: self.replies.clone(),
+            status: Status::Open,
         })
     }
 }
@@ -125,7 +166,7 @@ impl Draft {
 /// What stands under a line of the diff.
 #[derive(Debug, Clone)]
 pub enum Remark {
-    Comment(Comment),
+    Comment(Box<Comment>),
     Draft(Box<Draft>),
 }
 
@@ -151,6 +192,10 @@ pub struct Input {
 }
 
 impl Input {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     fn new(text: String) -> Self {
         Input {
             caret: text.len(),
@@ -248,6 +293,10 @@ struct Corners {
 const TOP: Corners = Corners {
     left: '┌',
     right: '┐',
+};
+const DIVIDER: Corners = Corners {
+    left: '├',
+    right: '┤',
 };
 const BOTTOM: Corners = Corners {
     left: '└',
@@ -349,19 +398,43 @@ pub fn caret_row(draft: &Draft, columns: usize) -> usize {
     1 + caret_in(&rows, draft.input.caret)
 }
 
-/// The screen rows of a remark: its text in a box.
+/// The rows of a box that hold `text`, with a caret if it is being written.
+fn body(text: &str, caret: Option<usize>, columns: usize) -> Vec<Line<'static>> {
+    let inner = inner_width(columns);
+    let rows = wrap_words(text, text_width(columns));
+    let caret_row = caret.map(|caret| caret_in(&rows, caret));
+    let mut lines = Vec::new();
+    for (i, row) in rows.into_iter().enumerate() {
+        let caret = caret.filter(|_| caret_row == Some(i));
+        let spans = text_spans(text, row, caret);
+        let used: usize = spans.iter().map(|s| prose_width(&s.content)).sum();
+        let mut line = vec![Span::raw(format!("│{}", " ".repeat(PADDING)))];
+        line.extend(spans);
+        // The space a row breaks after may take the padding's column.
+        let padding = " ".repeat((inner - PADDING).saturating_sub(used));
+        line.push(Span::raw(format!("{padding}│")));
+        lines.push(Line::from(line));
+    }
+    lines
+}
+
+/// The screen rows of a remark: its text and the replies to it in a box.
 pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<Line<'static>> {
     let t = theme::current();
     let label = |text, color: Color| Span::styled(text, Style::default().fg(color));
 
     let mut title = vec![label("comment", t.accent)];
+    if let Some(Status::Resolved) = placed.comment().map(|c| c.status) {
+        title.push(label(" · resolved", t.added));
+    }
     if placed.placement.fit == Fit::Changed {
         title.push(label(" · line changed since", t.modified));
     }
-    let (text, caret, border_color, footer) = match &placed.remark {
+    let (text, caret, replies, border_color, footer) = match &placed.remark {
         Remark::Draft(draft) => (
             &draft.input.text,
             Some(draft.input.caret),
+            &draft.replies,
             t.accent,
             hint_spans(&[
                 Hint {
@@ -375,11 +448,19 @@ pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<
             ]),
         ),
         Remark::Comment(comment) => {
+            let toggle = match comment.status {
+                Status::Open => "resolve",
+                Status::Resolved => "reopen",
+            };
             let footer = match state {
                 RowState::UnderCursor => hint_spans(&[
                     Hint {
                         key: "c",
                         action: "edit",
+                    },
+                    Hint {
+                        key: "r",
+                        action: toggle,
                     },
                     Hint {
                         key: "d",
@@ -388,33 +469,26 @@ pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<
                 ]),
                 RowState::Plain => Vec::new(),
             };
-            (&comment.text, None, t.dim, footer)
+            (&comment.text, None, &comment.replies, t.dim, footer)
         }
     };
 
     let inner = inner_width(columns);
-    let rows = wrap_words(text, text_width(columns));
-    let caret_row = caret.map(|caret| caret_in(&rows, caret));
-
-    let mut lines = vec![border(&TOP, title, LabelSide::Left, inner)];
-    for (i, row) in rows.into_iter().enumerate() {
-        let caret = caret.filter(|_| caret_row == Some(i));
-        let spans = text_spans(text, row, caret);
-        let used: usize = spans.iter().map(|s| prose_width(&s.content)).sum();
-        let mut line = vec![Span::raw(format!("│{}", " ".repeat(PADDING)))];
-        line.extend(spans);
-        // The space a row breaks after may take the padding's column.
-        let padding = " ".repeat((inner - PADDING).saturating_sub(used));
-        line.push(Span::raw(format!("{padding}│")));
-        lines.push(line);
+    let mut lines = vec![Line::from(border(&TOP, title, LabelSide::Left, inner))];
+    lines.extend(body(text, caret, columns));
+    for reply in replies {
+        let title = vec![label("reply", t.dim)];
+        let divider = border(&DIVIDER, title, LabelSide::Left, inner);
+        lines.push(Line::from(divider));
+        lines.extend(body(&reply.text, None, columns));
     }
-    lines.push(border(&BOTTOM, footer, LabelSide::Right, inner));
+    lines.push(Line::from(border(&BOTTOM, footer, LabelSide::Right, inner)));
 
     lines
         .into_iter()
-        .map(|mut spans| {
-            spans.insert(0, Span::raw(" ".repeat(INDENT)));
-            Line::from(spans).style(Style::default().fg(border_color))
+        .map(|mut line| {
+            line.spans.insert(0, Span::raw(" ".repeat(INDENT)));
+            line.style(Style::default().fg(border_color))
         })
         .collect()
 }
@@ -422,6 +496,14 @@ pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<
 // ---------------------------------------------------------------------------
 // Storage
 // ---------------------------------------------------------------------------
+
+/// What [`Store::update`] leaves behind.
+#[derive(Debug)]
+pub struct Updated<T> {
+    pub comments: Vec<Comment>,
+    /// What the change returned.
+    pub outcome: T,
+}
 
 /// Where comments are kept.
 #[derive(Debug)]
@@ -449,24 +531,55 @@ impl Store {
         }
     }
 
-    /// Adds a comment, or puts it in the place of the one with its id. Returns
+    /// Changes the comments as they are now, while no one else can, and saves
+    /// them if that changed any. Returns all there are then.
+    pub fn update<T>(&self, change: impl FnOnce(&mut Vec<Comment>) -> T) -> io::Result<Updated<T>> {
+        let _lock = self.lock()?;
+        let mut comments = self.load()?;
+        let before = comments.clone();
+        let outcome = change(&mut comments);
+        if comments != before {
+            self.save(&comments)?;
+        }
+        Ok(Updated { comments, outcome })
+    }
+
+    /// Held until dropped.
+    fn lock(&self) -> io::Result<File> {
+        fs::create_dir_all(&self.dir)?;
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join("comments.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Adds a comment, or takes over the line and text of the one with its id,
+    /// which keeps the replies it has by now. A new text reopens it. Returns
     /// all comments there are then.
     pub fn put(&self, comment: Comment) -> io::Result<Vec<Comment>> {
-        let mut comments = self.load()?;
-        match comments.iter_mut().find(|c| c.id == comment.id) {
-            Some(old) => *old = comment,
-            None => comments.push(comment),
-        }
-        self.save(&comments)?;
-        Ok(comments)
+        let updated =
+            self.update(
+                |comments| match comments.iter_mut().find(|c| c.id == comment.id) {
+                    Some(old) => {
+                        old.subject = comment.subject;
+                        if old.text != comment.text {
+                            old.text = comment.text;
+                            old.status = Status::Open;
+                        }
+                    }
+                    None => comments.push(comment),
+                },
+            )?;
+        Ok(updated.comments)
     }
 
     /// Removes a comment, if it is still there. Returns those that are left.
     pub fn remove(&self, id: CommentId) -> io::Result<Vec<Comment>> {
-        let mut comments = self.load()?;
-        comments.retain(|c| c.id != id);
-        self.save(&comments)?;
-        Ok(comments)
+        let updated = self.update(|comments| comments.retain(|c| c.id != id))?;
+        Ok(updated.comments)
     }
 
     /// Writes a new file and moves it in place, so a crash can't leave half of one.
@@ -478,6 +591,7 @@ impl Store {
     }
 
     pub fn clear(&self) -> io::Result<()> {
+        let _lock = self.lock()?;
         match fs::remove_file(self.path()) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -578,14 +692,43 @@ pub fn count_label(n: usize) -> String {
     format!("{n} comment{}", if n == 1 { "" } else { "s" })
 }
 
-/// All comments as markdown, in the order of the file list and the diff, each
-/// with the place its line is at now. Last come those on files that are no
-/// longer in the list, with the place they were at. The comments must be up to
-/// date with `state`, see [`follow_files`].
-pub fn to_markdown(comments: &[Comment], state: &GitState) -> String {
+/// Which comments an export holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Export {
+    Open,
+    All,
+}
+
+impl Export {
+    pub fn pick(self, comments: &[Comment]) -> impl Iterator<Item = &Comment> {
+        comments
+            .iter()
+            .filter(move |c| self == Export::All || c.status == Status::Open)
+    }
+}
+
+/// Tells whoever is handed the comments how to answer them.
+const HOW_TO_ANSWER: &str = "\
+---
+
+To answer a comment, run `drift comments reply <id> \"<text>\"`. When you have
+dealt with it, run `drift comments resolve <id> \"<what you did>\"`.
+";
+
+/// The comments `export` picks as markdown, in the order of the file list and
+/// the diff, each with the place its line is at now. Last come those on files
+/// that are no longer in the list, with the place they were at. Empty if there
+/// are none. The comments must be up to date with `state`, see [`follow_files`].
+pub fn to_markdown(comments: &[Comment], state: &GitState, export: Export) -> String {
+    let comments: Vec<&Comment> = export.pick(comments).collect();
     let mut entries = Vec::new();
     for file in &state.files {
-        let here: Vec<&Comment> = on_file(comments, &file.id()).collect();
+        let id = file.id();
+        let here: Vec<&Comment> = comments
+            .iter()
+            .copied()
+            .filter(|c| c.subject.file == id)
+            .collect();
         if here.is_empty() {
             continue;
         }
@@ -601,6 +744,9 @@ pub fn to_markdown(comments: &[Comment], state: &GitState) -> String {
                 &[gone],
             ));
         }
+    }
+    if !entries.is_empty() {
+        entries.push(HOW_TO_ANSWER.to_string());
     }
     entries.join("\n")
 }
@@ -652,12 +798,23 @@ fn placed_entry(comment: &Comment, place: Placement, file: &ChangedFile) -> Stri
 
 fn entry(comment: &Comment, line: usize, notes: &[String]) -> String {
     let mut out = format!("## {}:{line}", comment.subject.file.path);
+    let resolved = (comment.status == Status::Resolved).then_some("resolved");
+    let notes: Vec<&str> = resolved
+        .into_iter()
+        .chain(notes.iter().map(String::as_str))
+        .collect();
     if !notes.is_empty() {
         let _ = write!(out, " ({})", notes.join(", "));
     }
+    let _ = write!(out, "\n\nid: {}", comment.id);
     let code = comment.subject.anchor.snippet.line();
     let fence = fence_for(code);
     let _ = write!(out, "\n\n{fence}\n{code}\n{fence}\n\n{}\n", comment.text);
+    for reply in &comment.replies {
+        // Quoted, so that nothing in it passes for another comment.
+        let quoted: Vec<String> = reply.text.lines().map(|l| format!("> {l}")).collect();
+        let _ = write!(out, "\nReply:\n\n{}\n", quoted.join("\n"));
+    }
     out
 }
 
@@ -697,6 +854,8 @@ mod tests {
                 },
             },
             text: text.into(),
+            replies: Vec::new(),
+            status: Status::Open,
         }
     }
 
@@ -739,7 +898,7 @@ mod tests {
     fn box_rows_are_equally_wide() {
         let text = "a comment that is long enough to wrap, 你好 👨‍👩‍👧 ⚠️\nand a second line";
         for columns in [20, 31, 60, 200] {
-            let rows = boxed(Remark::Comment(comment(text)), columns);
+            let rows = boxed(Remark::Comment(Box::new(comment(text))), columns);
             let widths: Vec<usize> = rows.iter().map(|r| Line::raw(r.as_str()).width()).collect();
             assert!(widths.iter().all(|w| *w == widths[0]), "{rows:#?}");
             assert!(widths[0] <= columns, "{rows:#?}");
@@ -806,6 +965,51 @@ mod tests {
     }
 
     #[test]
+    fn edit_keeps_the_replies_that_came_meanwhile() {
+        let dir = TempDir::new("replies");
+        let store = Store::new(dir.path());
+        let old = comment("why?");
+        store.put(old.clone()).unwrap();
+        let draft = Draft::edit(&old);
+        let reply = Reply {
+            text: "because".into(),
+        };
+        store
+            .update(|comments| {
+                comments[0].replies.push(reply.clone());
+                comments[0].status = Status::Resolved;
+            })
+            .unwrap();
+
+        // Saved as it was: still resolved.
+        let saved = store.put(draft.finish().unwrap()).unwrap();
+        assert_eq!(saved[0].status, Status::Resolved);
+        assert_eq!(saved[0].replies, std::slice::from_ref(&reply));
+
+        let mut draft = draft;
+        draft.input.insert(" Really?");
+        let saved = store.put(draft.finish().unwrap()).unwrap();
+        assert_eq!(saved[0].status, Status::Open);
+        assert_eq!(saved[0].replies, [reply]);
+    }
+
+    #[test]
+    fn replies_are_in_the_box() {
+        let mut c = comment("why?");
+        c.status = Status::Resolved;
+        c.replies.push(Reply {
+            text: "because".into(),
+        });
+        let rows = boxed(Remark::Comment(Box::new(c)), 30);
+        assert_eq!(rows.len(), 5, "{rows:#?}");
+        assert!(rows[0].contains("resolved"), "{rows:#?}");
+        assert!(rows[2].contains("├─ reply ─"), "{rows:#?}");
+        assert!(rows[3].contains("because"), "{rows:#?}");
+        let widths: Vec<usize> = rows.iter().map(|r| Line::raw(r.as_str()).width()).collect();
+        assert!(widths.iter().all(|w| *w == widths[0]), "{rows:#?}");
+    }
+
+    #[test]
     fn caret_moves_over_whole_graphemes() {
         let mut input = Input::default();
         input.insert("a👨‍👩‍👧b");
@@ -824,8 +1028,11 @@ mod tests {
         let staged = changed_file("a.rs", EditKind::Modified, Change::Staged);
         assert_eq!(
             placed_entry(&c, removed, &staged),
-            "## a.rs:7 (staged, removed from above this line, was line 9)\n\n\
-             ````\n/// ```\n````\n\nwhy?\n"
+            format!(
+                "## a.rs:7 (staged, removed from above this line, was line 9)\n\n\
+                 id: {}\n\n````\n/// ```\n````\n\nwhy?\n",
+                c.id
+            )
         );
         // A deleted file has no line 7 to look at.
         let deleted = changed_file("a.rs", EditKind::Deleted, Change::Unstaged);
@@ -935,7 +1142,8 @@ mod tests {
 
     #[test]
     fn comments_on_files_that_left_the_list_are_exported() {
-        let text = to_markdown(&[comment("still here")], &GitState::default());
+        let comments = [comment("still here")];
+        let text = to_markdown(&comments, &GitState::default(), Export::Open);
         assert!(text.starts_with("## a.rs:3 (no longer in the diff)\n"));
         assert!(text.contains("still here"));
     }

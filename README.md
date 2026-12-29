@@ -21,18 +21,29 @@ drift
 
 Comment on lines of a diff before you push it, then hand the comments to an AI coding tool, or work through them yourself.
 
-Press `c` on a line of code in the diff view to write a comment on it. `Enter` saves it, `Alt+Enter` or `Ctrl+j` starts a new line, and `Esc` or `Ctrl+c` cancels. The comment then shows under its line. Press `c` again to edit it, or `d` to delete it. Saving it without any text deletes it too.
+Press `c` on a line of code in the diff view to write a comment on it. `Enter` saves it, `Alt+Enter` or `Ctrl+j` starts a new line, and `Esc` or `Ctrl+c` cancels. The comment then shows under its line. Press `c` again to edit it, `r` to resolve or reopen it, or `d` to delete it. Saving it without any text deletes it too.
 
-To hand the comments over, press `y` to copy them all as markdown, or let the tool read them itself:
+To hand the comments over, press `y` to copy the open ones as markdown, or let the tool read them itself:
 
 ```sh
-drift comments          # print all comments, each with its file, line and code
+drift comments          # print the open comments, each with its id, file, line and code
+drift comments --all    # also print the resolved ones
 drift comments --clear  # delete all comments
 ```
 
+The tool can answer them, using the id:
+
+```sh
+drift comments reply 1a2b3c4d "This is needed for empty files."
+drift comments resolve 1a2b3c4d "Renamed it."  # the text is optional
+drift comments reopen 1a2b3c4d
+```
+
+A text of `-` is read from standard input. The markdown ends with these instructions, so pasting it is enough for the tool to know how to answer. Replies show under their comment in the diff as they come in. A resolved comment stays there, marked as such, until you delete or clear it. Editing its text reopens it.
+
 A comment follows its line when the code around it moves, and its file when that is staged, unstaged or, if it is already committed, renamed with `git mv`. drift finds the line by its text and, if the file has more lines like it, by just as much of the code around it as tells them apart. If any of that was edited, or is no longer in one place only, the comment stays near its old place and is marked `line changed since`. It then may still be right, but check it before you act on it.
 
-A comment on a staged change stays with the staged change, also when the file is edited again. Comments on files that no longer have changes, for example because they were committed, are not shown in a diff. The title bar of the list view still counts them, and `y` and `drift comments` include them, until you clear them. If a file's changes go away while you are writing a comment on it, the comment stays open until you save or cancel it.
+A comment on a staged change stays with the staged change, also when the file is edited again. Comments on files that no longer have changes, for example because they were committed, are not shown in a diff. The title bar of the list view still counts them, and `y` and `drift comments` include the open ones, until you clear them. If a file's changes go away while you are writing a comment on it, the comment stays open until you save or cancel it.
 
 Comments are kept in `drift/comments.json` in the repository's git directory, so they are still there the next time you start drift and never end up in a commit. Copying uses `pbcopy` on macOS and the terminal's clipboard support (OSC 52) elsewhere; if your terminal doesn't have that, use `drift comments`.
 
@@ -60,7 +71,7 @@ Pick a color theme with `--theme <name>`, or set `DRIFT_THEME` in your shell pro
 | `Enter` | open diff for selected file |
 | `e` | open file in `$EDITOR` |
 | `a` | stage the selected file (`git add`) |
-| `y` | copy all comments as markdown |
+| `y` | copy the open comments as markdown |
 | `q` / `Ctrl+c` | quit |
 
 ### Diff view
@@ -75,9 +86,10 @@ Pick a color theme with `--theme <name>`, or set `DRIFT_THEME` in your shell pro
 | `J` / `K` | on an expand bar: show 20 more lines down / up |
 | `x` | collapse everything back to the default context |
 | `c` | comment on the line, or edit its comment |
+| `r` | resolve the comment, or reopen it |
 | `d` | delete the comment |
 | `n` / `N` | jump to next/previous comment |
-| `y` | copy all comments as markdown |
+| `y` | copy the open comments as markdown |
 | `w` | toggle wrapping of long lines (on by default) |
 | `Ctrl+d` / `Ctrl+u` | half page down/up |
 | `Ctrl+f` / `Ctrl+b` | full page down/up |

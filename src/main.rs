@@ -38,7 +38,7 @@ mod testing;
 mod theme;
 mod watch;
 mod wrap;
-use comment::{Comment, CommentId, Draft, Remark, Subject};
+use comment::{Comment, CommentId, Draft, Export, Remark, Reply, Status, Subject};
 use status::fetch_git_state;
 
 // ---------------------------------------------------------------------------
@@ -352,8 +352,7 @@ fn render_diff(app: &App, file: &ChangedFile, draft: Option<Draft>) -> Vec<diff:
     // A draft goes last, so that it is right under what was there already.
     let remarks = comment::on_file(&app.comments, &id)
         .filter(|c| Some(c.id) != edited)
-        .cloned()
-        .map(Remark::Comment)
+        .map(|c| Remark::Comment(Box::new(c.clone())))
         .chain(draft.map(|draft| Remark::Draft(Box::new(draft))))
         .collect();
     diff::render(file, revealed, remarks)
@@ -401,9 +400,33 @@ fn title_prefix(branch: &str) -> Vec<Span<'static>> {
 }
 
 /// How many comments there are, as the list and both titles show it.
-fn comment_count(n: usize) -> Option<Span<'static>> {
-    let style = Style::default().fg(theme::current().accent);
-    (n > 0).then(|| Span::styled(format!("  {}", comment::count_label(n)), style))
+#[derive(Clone, Copy)]
+struct CommentCount {
+    total: usize,
+    resolved: usize,
+}
+
+impl CommentCount {
+    fn of<'a>(comments: impl Iterator<Item = &'a Comment>) -> Self {
+        let none = CommentCount {
+            total: 0,
+            resolved: 0,
+        };
+        comments.fold(none, |count, c| CommentCount {
+            total: count.total + 1,
+            resolved: count.resolved + usize::from(c.status == Status::Resolved),
+        })
+    }
+
+    fn span(self) -> Option<Span<'static>> {
+        let style = Style::default().fg(theme::current().accent);
+        let resolved = match self.resolved {
+            0 => String::new(),
+            n => format!(" ({n} resolved)"),
+        };
+        let label = comment::count_label(self.total);
+        (self.total > 0).then(|| Span::styled(format!("  {label}{resolved}"), style))
+    }
 }
 
 fn notice_span(notice: &Notice) -> Span<'static> {
@@ -434,7 +457,7 @@ fn build_title(app: &App) -> Line<'static> {
     }
 
     // All of them, also those on files that are no longer in the list.
-    spans.extend(comment_count(app.comments.len()));
+    spans.extend(CommentCount::of(app.comments.iter()).span());
 
     if let Some(err) = &app.watch_error {
         spans.push(Span::styled(
@@ -452,7 +475,7 @@ fn build_diff_title(app: &App) -> Line<'static> {
     let mut spans = title_prefix(&app.branch);
     spans.push(Span::raw("  "));
     if let Some(f) = selected_file(app) {
-        let comments = comment::on_file(&app.comments, &f.id()).count();
+        let comments = CommentCount::of(comment::on_file(&app.comments, &f.id()));
         spans.extend(file_spans(f, Modifier::BOLD, comments));
     }
     Line::from(spans)
@@ -474,7 +497,7 @@ fn build_list_lines(state: &GitState, comments: &[Comment]) -> Vec<Line<'static>
             )),
             ListRow::File(file) => {
                 let mut spans = vec![Span::raw(" ")];
-                let comments = comment::on_file(comments, &file.id()).count();
+                let comments = CommentCount::of(comment::on_file(comments, &file.id()));
                 spans.extend(file_spans(file, Modifier::empty(), comments));
                 Line::from(spans)
             }
@@ -484,7 +507,11 @@ fn build_list_lines(state: &GitState, comments: &[Comment]) -> Vec<Line<'static>
 
 /// Status letter, path, line counts and number of comments: one file as both
 /// views show it.
-fn file_spans(f: &ChangedFile, path_modifier: Modifier, comments: usize) -> Vec<Span<'static>> {
+fn file_spans(
+    f: &ChangedFile,
+    path_modifier: Modifier,
+    comments: CommentCount,
+) -> Vec<Span<'static>> {
     let t = theme::current();
     let path_style = Style::default().fg(t.text).add_modifier(path_modifier);
     let mut spans = vec![
@@ -500,7 +527,7 @@ fn file_spans(f: &ChangedFile, path_modifier: Modifier, comments: usize) -> Vec<
             Style::default().fg(t.dim),
         ));
     }
-    spans.extend(comment_count(comments));
+    spans.extend(comments.span());
     spans
 }
 
@@ -843,11 +870,20 @@ fn open_editor(
 }
 
 const USAGE: &str = "usage: drift [--theme <name>] [--list-themes]
-       drift comments [--clear]
+       drift comments [--all | --clear]
+       drift comments reply <id> <text>
+       drift comments resolve <id> [<text>]
+       drift comments reopen <id>
 
 Commands:
-  comments          print the review comments as markdown
+  comments          print the open review comments as markdown
+  comments --all    also print the resolved ones
   comments --clear  delete all of them
+  comments reply    answer a comment
+  comments resolve  mark a comment as dealt with, with an answer if given
+  comments reopen   mark it as open again
+
+A <text> of - is read from standard input.
 
 Options:
   --theme <name>   color theme (also $DRIFT_THEME); default: auto, which
@@ -858,8 +894,22 @@ Options:
 /// What drift was started to do.
 enum Invocation {
     Watch(theme::Theme),
-    PrintComments,
+    PrintComments(Export),
     ClearComments,
+    Answer(Answer),
+}
+
+/// A change to one comment from the command line.
+struct Answer {
+    /// As `drift comments` prints it.
+    id: String,
+    change: AnswerChange,
+}
+
+enum AnswerChange {
+    Reply(Reply),
+    Resolve(Option<Reply>),
+    Reopen,
 }
 
 /// Picks the theme from `--theme`, then `$DRIFT_THEME`, then the default.
@@ -886,9 +936,25 @@ fn parse_args() -> Invocation {
             }
             "comments" => {
                 let rest: Vec<String> = args.collect();
+                let reply = |text: &str| {
+                    read_reply(text).unwrap_or_else(|e| fail(format!("can't reply: {e}")))
+                };
+                let answer = |id: &str, change| {
+                    Invocation::Answer(Answer {
+                        id: id.to_string(),
+                        change,
+                    })
+                };
                 match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-                    [] => return Invocation::PrintComments,
+                    [] => return Invocation::PrintComments(Export::Open),
+                    ["--all"] => return Invocation::PrintComments(Export::All),
                     ["--clear"] => return Invocation::ClearComments,
+                    ["reply", id, text] => return answer(id, AnswerChange::Reply(reply(text))),
+                    ["resolve", id] => return answer(id, AnswerChange::Resolve(None)),
+                    ["resolve", id, text] => {
+                        return answer(id, AnswerChange::Resolve(Some(reply(text))));
+                    }
+                    ["reopen", id] => return answer(id, AnswerChange::Reopen),
                     ["-h" | "--help"] => help(),
                     _ => fail(format!(
                         "unexpected arguments '{}'\n\n{USAGE}",
@@ -922,23 +988,72 @@ fn parse_args() -> Invocation {
     Invocation::Watch(theme)
 }
 
-fn print_comments(store: &comment::Store) -> io::Result<()> {
+/// The reply that the argument `text` gives.
+fn read_reply(text: &str) -> io::Result<Reply> {
+    let text = if text == "-" {
+        io::read_to_string(io::stdin())?
+    } else {
+        text.to_string()
+    };
+    // Cleaned like typed text, as it is drawn the same way.
+    let mut input = comment::Input::default();
+    input.insert(&text);
+    let text = input.text().trim().to_string();
+    if text.is_empty() {
+        return Err(io::Error::other("the text is empty"));
+    }
+    Ok(Reply { text })
+}
+
+fn answer_comment(store: &comment::Store, answer: Answer) -> io::Result<()> {
+    let Answer { id, change } = answer;
+    let updated = store.update(|comments| {
+        let mut matching = comments.iter_mut().filter(|c| c.id.to_string() == id);
+        let (Some(comment), None) = (matching.next(), matching.next()) else {
+            return false;
+        };
+        match change {
+            AnswerChange::Reply(reply) => comment.replies.push(reply),
+            AnswerChange::Resolve(reply) => {
+                comment.replies.extend(reply);
+                comment.status = Status::Resolved;
+            }
+            AnswerChange::Reopen => comment.status = Status::Open,
+        }
+        true
+    })?;
+    if !updated.outcome {
+        eprintln!("drift: no comment with id '{id}'; see `drift comments --all`");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn print_comments(store: &comment::Store, export: Export) -> io::Result<()> {
     let mut comments = store.load().unwrap_or_else(|e| {
         eprintln!("drift: can't read {}: {e}", store.path().display());
         std::process::exit(1);
     });
-    if comments.is_empty() {
-        eprintln!("drift: no comments");
+    if export.pick(&comments).next().is_none() {
+        eprintln!("drift: {}", none_to_export(&comments));
         return Ok(());
     }
     // Not saved, so that this only reads and works in a read-only sandbox.
     let state = fetch_git_state();
     comment::follow_files(comments.iter_mut().map(|c| &mut c.subject), &state);
-    let markdown = comment::to_markdown(&comments, &state);
+    let markdown = comment::to_markdown(&comments, &state, export);
     match stdout().write_all(markdown.as_bytes()) {
         // The reader, such as `head`, has seen enough.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         result => result,
+    }
+}
+
+fn none_to_export(comments: &[Comment]) -> &'static str {
+    if comments.is_empty() {
+        "no comments"
+    } else {
+        "no open comments"
     }
 }
 
@@ -960,8 +1075,9 @@ fn main() -> io::Result<()> {
     let comment_store = comment::Store::new(git_dir);
     match invocation {
         Invocation::Watch(theme) => theme::init(theme),
-        Invocation::PrintComments => return print_comments(&comment_store),
+        Invocation::PrintComments(export) => return print_comments(&comment_store, export),
         Invocation::ClearComments => return comment_store.clear(),
+        Invocation::Answer(answer) => return answer_comment(&comment_store, answer),
     }
 
     let mut out = stdout();
@@ -1220,6 +1336,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> KeyAction {
                 KeyCode::Char('N') => view.jump_to_previous(diff::DiffRow::is_remark),
                 KeyCode::Char('c') => start_draft(app),
                 KeyCode::Char('d') => delete_comment_at_cursor(app),
+                KeyCode::Char('r') => toggle_resolved_at_cursor(app),
                 KeyCode::Char('y') => copy_comments(app),
 
                 // Expand the collapsed region under the cursor
@@ -1297,11 +1414,16 @@ fn load_comments(app: &mut App) {
             return;
         }
     }
-    let subjects = app.comments.iter_mut().map(|c| &mut c.subject);
-    if comment::follow_files(subjects, &app.git_state) == comment::Followed::Moved
-        && let Err(e) = app.comment_store.save(&app.comments)
-    {
-        app.notice = Some(save_failed(&e));
+    let state = &app.git_state;
+    let follow = |comments: &mut Vec<Comment>| {
+        comment::follow_files(comments.iter_mut().map(|c| &mut c.subject), state)
+    };
+    if follow(&mut app.comments) == comment::Followed::Moved {
+        // Again on what is there now, which may have new replies.
+        match app.comment_store.update(follow) {
+            Ok(updated) => app.comments = updated.comments,
+            Err(e) => app.notice = Some(save_failed(&e)),
+        }
     }
 }
 
@@ -1396,6 +1518,31 @@ fn delete_comment_at_cursor(app: &mut App) {
     close_remark(app, next);
 }
 
+/// Resolves the comment at the cursor, or reopens it.
+fn toggle_resolved_at_cursor(app: &mut App) {
+    let AppView::Diff(view) = &app.view else {
+        return;
+    };
+    let Some(comment) = view.comment_at_cursor() else {
+        app.notice = Some(Notice::Hint("move to a comment to resolve it".into()));
+        return;
+    };
+    let (id, status) = (comment.id, comment.status.toggled());
+    let updated = app.comment_store.update(|comments| {
+        if let Some(comment) = comments.iter_mut().find(|c| c.id == id) {
+            comment.status = status;
+        }
+    });
+    match updated {
+        Ok(updated) => app.comments = updated.comments,
+        Err(e) => {
+            app.notice = Some(save_failed(&e));
+            return;
+        }
+    }
+    close_remark(app, Some(id));
+}
+
 /// Renders the open diff after the draft or a comment at the cursor went away,
 /// with the cursor on the comment `next`, or else on the line it was at.
 fn close_remark(app: &mut App, next: Option<CommentId>) {
@@ -1414,18 +1561,17 @@ fn close_remark(app: &mut App, next: Option<CommentId>) {
     }
 }
 
-/// Copies all comments as markdown.
+/// Copies the open comments as markdown.
 fn copy_comments(app: &mut App) {
-    if app.comments.is_empty() {
-        app.notice = Some(Notice::Hint("no comments to copy".into()));
+    let open = Export::Open.pick(&app.comments).count();
+    if open == 0 {
+        let hint = format!("{} to copy", none_to_export(&app.comments));
+        app.notice = Some(Notice::Hint(hint));
         return;
     }
-    let markdown = comment::to_markdown(&app.comments, &app.git_state);
+    let markdown = comment::to_markdown(&app.comments, &app.git_state, Export::Open);
     app.notice = Some(match clipboard::copy(&markdown) {
-        Ok(()) => Notice::Done(format!(
-            "copied {}",
-            comment::count_label(app.comments.len())
-        )),
+        Ok(()) => Notice::Done(format!("copied {}", comment::count_label(open))),
         Err(e) => Notice::Failed(format!("can't copy: {e}")),
     });
 }
@@ -1506,16 +1652,19 @@ impl DiffView {
     }
 
     /// The comment under the cursor, or else the one on the line under the
-    /// cursor. One whose line has changed only counts if the cursor is on it, so
-    /// that the line that is there now can get its own.
+    /// cursor. One that is resolved, or whose line has changed, only counts if
+    /// the cursor is on it, so that the line that is there now can get its own.
     fn comment_at_cursor(&self) -> Option<&Comment> {
         let mut rows = self.rows.get(self.cursor..)?.iter();
         match rows.next()?.remark() {
             Some(placed) => placed.comment(),
             None => rows
                 .map_while(diff::DiffRow::remark)
-                .find(|placed| placed.placement.fit == snippet::Fit::Same)?
-                .comment(),
+                .filter_map(|placed| {
+                    let comment = placed.comment()?;
+                    (placed.placement.fit == snippet::Fit::Same).then_some(comment)
+                })
+                .find(|comment| comment.status == Status::Open),
         }
     }
 

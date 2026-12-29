@@ -253,3 +253,37 @@ fn only_a_correct_clear_deletes_comments() {
     assert!(repo.drift(&["comments", "--clear"]).status.success());
     assert_eq!(repo.headings(), Vec::<String>::new());
 }
+
+#[test]
+fn comment_is_answered_and_resolved_by_its_id() {
+    let repo = Repo::new("answer");
+    // Stored without replies or a status, as before there were any.
+    repo.save(&[comment("a.txt", &json!({ "New": 1 }), "x", &[], &[])]);
+    let print = |args: &[&str]| {
+        let output = repo.drift(args);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let id = "00000001";
+    assert!(print(&["comments"]).contains(&format!("id: {id}\n")));
+
+    print(&["comments", "reply", id, "## not a heading\nsecond"]);
+    let text = print(&["comments"]);
+    assert!(
+        text.contains("Reply:\n\n> ## not a heading\n> second\n"),
+        "{text}"
+    );
+
+    print(&["comments", "resolve", id, "done"]);
+    assert_eq!(print(&["comments"]), "");
+    let text = print(&["comments", "--all"]);
+    assert!(text.contains("(resolved, no longer in the diff)"), "{text}");
+    assert!(text.contains("> done\n"), "{text}");
+
+    print(&["comments", "reopen", id]);
+    assert_eq!(repo.headings(), ["a.txt:1 (no longer in the diff)"]);
+
+    let code = |args: &[&str]| repo.drift(args).status.code();
+    assert_eq!(code(&["comments", "resolve", "ffffffff"]), Some(1));
+    assert_eq!(code(&["comments", "reply", id, "  "]), Some(2));
+}
