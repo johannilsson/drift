@@ -4,12 +4,12 @@ use std::collections::HashMap;
 
 use crate::{Change, ChangedFile, Edit, EditKind, GitState, LineCounts, run_git};
 
+/// The kind for a status letter that comes with one path.
 fn parse_status_char(c: char) -> EditKind {
     match c {
         'M' => EditKind::Modified,
         'A' => EditKind::Added,
         'D' => EditKind::Deleted,
-        'R' => EditKind::Renamed,
         _ => EditKind::Modified,
     }
 }
@@ -56,24 +56,29 @@ struct NameStatus {
 
 /// Parses `git diff --name-status -z`.
 ///
-/// Records are `M\0path\0`, or for renames and copies `R100\0old\0new\0`;
-/// the new path is the one kept.
+/// Records are `M\0path\0`, or for renames and copies `R100\0old\0new\0`.
 fn parse_name_status_z(output: &str) -> Vec<NameStatus> {
     let mut entries = Vec::new();
     let mut fields = output.split('\0').filter(|f| !f.is_empty());
     while let Some(status) = fields.next() {
         let letter = status.chars().next().expect("empty fields are left out");
-        let path = if matches!(letter, 'R' | 'C') {
-            fields.next();
-            fields.next()
-        } else {
-            fields.next()
+        let mut path = || fields.next().map(ToString::to_string);
+        let record = match letter {
+            'R' => path().zip(path()).map(|(from, path)| NameStatus {
+                kind: EditKind::Renamed { from },
+                path,
+            }),
+            'C' => path().and_then(|_from| path()).map(|path| NameStatus {
+                kind: parse_status_char(letter),
+                path,
+            }),
+            _ => path().map(|path| NameStatus {
+                kind: parse_status_char(letter),
+                path,
+            }),
         };
-        let Some(path) = path else { break };
-        entries.push(NameStatus {
-            kind: parse_status_char(letter),
-            path: path.to_string(),
-        });
+        let Some(record) = record else { break };
+        entries.push(record);
     }
     entries
 }
@@ -149,7 +154,12 @@ mod tests {
             parse_name_status_z(out),
             vec![
                 entry(EditKind::Modified, "räksmörgås.txt"),
-                entry(EditKind::Renamed, "new.txt"),
+                entry(
+                    EditKind::Renamed {
+                        from: "old.txt".into()
+                    },
+                    "new.txt"
+                ),
                 entry(EditKind::Added, "spaced name.txt"),
             ]
         );

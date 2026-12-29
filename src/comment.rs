@@ -1,0 +1,942 @@
+//! Review comments on lines of the diff.
+//!
+//! Comments are kept in a JSON file inside the repository's git directory, so
+//! they outlive drift without showing up in git. The file is read again before
+//! each change, so several drifts, and `drift comments --clear`, can share it.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::hash::{BuildHasher, RandomState};
+use std::io;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::diff::{self, Anchor, LineAt, PlacedRemark, Placement};
+use crate::snippet::Fit;
+use crate::wrap::{prose_width, wrap_words};
+use crate::{ChangedFile, FileId, GitState, RowState, Section, theme};
+
+/// Tells comments apart, also those with the same text on the same line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentId(u64);
+
+impl CommentId {
+    fn random() -> Self {
+        CommentId(RandomState::new().hash_one(()))
+    }
+}
+
+/// What a comment is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subject {
+    /// The file's entry in the list, kept up to date by [`follow_files`].
+    pub file: FileId,
+    /// The file's path in the last commit, which is another one if it was
+    /// renamed since. Kept up to date likewise, for as long as the file exists.
+    committed_as: String,
+    pub anchor: Anchor,
+}
+
+impl Subject {
+    pub fn new(file: &ChangedFile, anchor: Anchor, state: &GitState) -> Self {
+        Subject {
+            file: file.id(),
+            committed_as: state.committed_path(file).to_string(),
+            anchor,
+        }
+    }
+
+    fn move_to(&mut self, file: &ChangedFile, state: &GitState) {
+        self.file = file.id();
+        self.committed_as = state.committed_path(file).to_string();
+    }
+
+    /// Moves to the entry the file has in the list now, if it has one.
+    fn follow_file(&mut self, state: &GitState) {
+        if let Some(file) = state.shown_file(&self.file) {
+            self.move_to(file, state);
+        } else if fs::symlink_metadata(&self.file.path).is_ok() {
+            // It has no changes, so the last commit has it under this name.
+            self.committed_as.clone_from(&self.file.path);
+        } else if !state.is_new(&self.committed_as) {
+            // Renamed back, or to yet another name: git knows either only by the
+            // committed one. A new file with that name is another file.
+            let committed = FileId {
+                path: self.committed_as.clone(),
+                section: self.file.section,
+            };
+            if let Some(file) = state.shown_file(&committed) {
+                self.move_to(file, state);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: CommentId,
+    pub subject: Subject,
+    pub text: String,
+}
+
+/// A comment being written.
+#[derive(Debug, Clone)]
+pub struct Draft {
+    /// That of the comment being edited, or a new one.
+    pub id: CommentId,
+    pub subject: Subject,
+    pub input: Input,
+}
+
+impl Draft {
+    pub fn new(subject: Subject) -> Self {
+        Draft {
+            id: CommentId::random(),
+            subject,
+            input: Input::default(),
+        }
+    }
+
+    pub fn edit(comment: &Comment) -> Self {
+        Draft {
+            id: comment.id,
+            subject: comment.subject.clone(),
+            input: Input::new(comment.text.clone()),
+        }
+    }
+
+    /// The comment this makes when saved, or `None` if nothing was written.
+    pub fn finish(&self) -> Option<Comment> {
+        let text = self.input.text.trim();
+        (!text.is_empty()).then(|| Comment {
+            id: self.id,
+            subject: self.subject.clone(),
+            text: text.to_string(),
+        })
+    }
+}
+
+/// What stands under a line of the diff.
+#[derive(Debug, Clone)]
+pub enum Remark {
+    Comment(Comment),
+    Draft(Box<Draft>),
+}
+
+impl Remark {
+    pub fn anchor(&self) -> &Anchor {
+        match self {
+            Remark::Comment(comment) => &comment.subject.anchor,
+            Remark::Draft(draft) => &draft.subject.anchor,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text input
+// ---------------------------------------------------------------------------
+
+/// Text with a caret in it.
+#[derive(Debug, Clone, Default)]
+pub struct Input {
+    text: String,
+    /// Byte offset the next character goes to; always between graphemes.
+    caret: usize,
+}
+
+impl Input {
+    fn new(text: String) -> Self {
+        Input {
+            caret: text.len(),
+            text,
+        }
+    }
+
+    /// Inserts typed or pasted text. Terminals paste line ends as `\r`; other
+    /// control characters can't be drawn and are left out.
+    pub fn insert(&mut self, text: &str) {
+        let clean: String = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\t', "    ")
+            .chars()
+            .filter(|&c| c == '\n' || !c.is_control())
+            .collect();
+        self.text.insert_str(self.caret, &clean);
+        self.caret += clean.len();
+    }
+
+    pub fn left(&mut self) {
+        let before = self.text[..self.caret].graphemes(true).next_back();
+        self.caret -= before.map_or(0, str::len);
+    }
+
+    pub fn right(&mut self) {
+        let after = self.text[self.caret..].graphemes(true).next();
+        self.caret += after.map_or(0, str::len);
+    }
+
+    /// Moves to the start of the caret's line.
+    pub fn home(&mut self) {
+        self.caret = self.text[..self.caret].rfind('\n').map_or(0, |i| i + 1);
+    }
+
+    /// Moves to the end of the caret's line.
+    pub fn end(&mut self) {
+        let rest = &self.text[self.caret..];
+        self.caret += rest.find('\n').unwrap_or(rest.len());
+    }
+
+    pub fn backspace(&mut self) {
+        let end = self.caret;
+        self.left();
+        self.text.drain(self.caret..end);
+    }
+
+    pub fn delete(&mut self) {
+        let start = self.caret;
+        self.right();
+        self.text.drain(start..self.caret);
+        self.caret = start;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Box in the diff
+// ---------------------------------------------------------------------------
+
+/// Columns a box is indented by.
+const INDENT: usize = 4;
+/// Widest a box gets; prose is hard to read in longer rows.
+const MAX_WIDTH: usize = 90;
+/// Columns between a side of a box and its text.
+const PADDING: usize = 1;
+
+/// Columns between the sides of a box on a screen of `columns`.
+fn inner_width(columns: usize) -> usize {
+    let sides = 2;
+    columns
+        .saturating_sub(INDENT)
+        .min(MAX_WIDTH)
+        .saturating_sub(sides)
+        .max(1 + 2 * PADDING)
+}
+
+/// Columns for the text of a box on a screen of `columns`.
+fn text_width(columns: usize) -> usize {
+    inner_width(columns) - 2 * PADDING
+}
+
+/// Where a label stands in a box's border.
+#[derive(Clone, Copy)]
+enum LabelSide {
+    Left,
+    Right,
+}
+
+struct Corners {
+    left: char,
+    right: char,
+}
+
+const TOP: Corners = Corners {
+    left: '┌',
+    right: '┐',
+};
+const BOTTOM: Corners = Corners {
+    left: '└',
+    right: '┘',
+};
+
+/// A border `inner` columns wide between its corners, with a label if there is
+/// one and it fits.
+fn border(
+    corners: &Corners,
+    label: Vec<Span<'static>>,
+    side: LabelSide,
+    inner: usize,
+) -> Vec<Span<'static>> {
+    let mut framed = Vec::new();
+    if !label.is_empty() {
+        let (before, after) = match side {
+            LabelSide::Left => ("─ ", " "),
+            LabelSide::Right => (" ", " ─"),
+        };
+        framed.push(Span::raw(before));
+        framed.extend(label);
+        framed.push(Span::raw(after));
+    }
+    let used: usize = framed.iter().map(Span::width).sum();
+    let (framed, dashes) = match inner.checked_sub(used) {
+        Some(left) => (framed, left),
+        None => (Vec::new(), inner),
+    };
+    let dashes = Span::raw("─".repeat(dashes));
+
+    let mut spans = vec![Span::raw(corners.left.to_string())];
+    match side {
+        LabelSide::Left => {
+            spans.extend(framed);
+            spans.push(dashes);
+        }
+        LabelSide::Right => {
+            spans.push(dashes);
+            spans.extend(framed);
+        }
+    }
+    spans.push(Span::raw(corners.right.to_string()));
+    spans
+}
+
+/// A key and what it does.
+struct Hint {
+    key: &'static str,
+    action: &'static str,
+}
+
+/// Hints such as `d delete`, as shown in a box's border.
+fn hint_spans(hints: &[Hint]) -> Vec<Span<'static>> {
+    let t = theme::current();
+    let key_style = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    let mut spans = Vec::new();
+    for Hint { key, action } in hints {
+        if !spans.is_empty() {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(*key, key_style));
+        let action = format!(" {action}");
+        spans.push(Span::styled(action, Style::default().fg(t.dim)));
+    }
+    spans
+}
+
+/// A row of a box's text, with the grapheme at the caret, if it is in this
+/// row, in reverse video.
+fn text_spans(text: &str, row: Range<usize>, caret: Option<usize>) -> Vec<Span<'static>> {
+    let style = Style::default().fg(theme::current().text);
+    let Some(caret) = caret else {
+        return vec![Span::styled(text[row].to_string(), style)];
+    };
+    let at_caret = text[caret..row.end].graphemes(true).next();
+    let after = caret + at_caret.map_or(0, str::len);
+    vec![
+        Span::styled(text[row.start..caret].to_string(), style),
+        Span::styled(
+            at_caret.unwrap_or(" ").to_string(),
+            style.add_modifier(Modifier::REVERSED),
+        ),
+        Span::styled(text[after..row.end].to_string(), style),
+    ]
+}
+
+/// The row of `rows` the caret is in.
+fn caret_in(rows: &[Range<usize>], caret: usize) -> usize {
+    rows.iter()
+        .rposition(|row| row.start <= caret)
+        .expect("the first row starts at 0")
+}
+
+/// The screen row of a draft's box that holds its caret.
+pub fn caret_row(draft: &Draft, columns: usize) -> usize {
+    let rows = wrap_words(&draft.input.text, text_width(columns));
+    // The top border comes first.
+    1 + caret_in(&rows, draft.input.caret)
+}
+
+/// The screen rows of a remark: its text in a box.
+pub fn box_lines(placed: &PlacedRemark, state: RowState, columns: usize) -> Vec<Line<'static>> {
+    let t = theme::current();
+    let label = |text, color: Color| Span::styled(text, Style::default().fg(color));
+
+    let mut title = vec![label("comment", t.accent)];
+    if placed.placement.fit == Fit::Changed {
+        title.push(label(" · line changed since", t.modified));
+    }
+    let (text, caret, border_color, footer) = match &placed.remark {
+        Remark::Draft(draft) => (
+            &draft.input.text,
+            Some(draft.input.caret),
+            t.accent,
+            hint_spans(&[
+                Hint {
+                    key: "⏎",
+                    action: "save",
+                },
+                Hint {
+                    key: "esc",
+                    action: "cancel",
+                },
+            ]),
+        ),
+        Remark::Comment(comment) => {
+            let footer = match state {
+                RowState::UnderCursor => hint_spans(&[
+                    Hint {
+                        key: "c",
+                        action: "edit",
+                    },
+                    Hint {
+                        key: "d",
+                        action: "delete",
+                    },
+                ]),
+                RowState::Plain => Vec::new(),
+            };
+            (&comment.text, None, t.dim, footer)
+        }
+    };
+
+    let inner = inner_width(columns);
+    let rows = wrap_words(text, text_width(columns));
+    let caret_row = caret.map(|caret| caret_in(&rows, caret));
+
+    let mut lines = vec![border(&TOP, title, LabelSide::Left, inner)];
+    for (i, row) in rows.into_iter().enumerate() {
+        let caret = caret.filter(|_| caret_row == Some(i));
+        let spans = text_spans(text, row, caret);
+        let used: usize = spans.iter().map(|s| prose_width(&s.content)).sum();
+        let mut line = vec![Span::raw(format!("│{}", " ".repeat(PADDING)))];
+        line.extend(spans);
+        // The space a row breaks after may take the padding's column.
+        let padding = " ".repeat((inner - PADDING).saturating_sub(used));
+        line.push(Span::raw(format!("{padding}│")));
+        lines.push(line);
+    }
+    lines.push(border(&BOTTOM, footer, LabelSide::Right, inner));
+
+    lines
+        .into_iter()
+        .map(|mut spans| {
+            spans.insert(0, Span::raw(" ".repeat(INDENT)));
+            Line::from(spans).style(Style::default().fg(border_color))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+/// Where comments are kept.
+#[derive(Debug)]
+pub struct Store {
+    /// drift's directory in the git directory, which may not exist yet.
+    dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(git_dir: &Path) -> Self {
+        Store {
+            dir: git_dir.join("drift"),
+        }
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.dir.join("comments.json")
+    }
+
+    pub fn load(&self) -> io::Result<Vec<Comment>> {
+        match fs::read(self.path()) {
+            Ok(json) => Ok(serde_json::from_slice(&json)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Adds a comment, or puts it in the place of the one with its id. Returns
+    /// all comments there are then.
+    pub fn put(&self, comment: Comment) -> io::Result<Vec<Comment>> {
+        let mut comments = self.load()?;
+        match comments.iter_mut().find(|c| c.id == comment.id) {
+            Some(old) => *old = comment,
+            None => comments.push(comment),
+        }
+        self.save(&comments)?;
+        Ok(comments)
+    }
+
+    /// Removes a comment, if it is still there. Returns those that are left.
+    pub fn remove(&self, id: CommentId) -> io::Result<Vec<Comment>> {
+        let mut comments = self.load()?;
+        comments.retain(|c| c.id != id);
+        self.save(&comments)?;
+        Ok(comments)
+    }
+
+    /// Writes a new file and moves it in place, so a crash can't leave half of one.
+    pub fn save(&self, comments: &[Comment]) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let new = self.dir.join("comments.json.new");
+        fs::write(&new, serde_json::to_vec_pretty(comments)?)?;
+        fs::rename(&new, self.path())
+    }
+
+    pub fn clear(&self) -> io::Result<()> {
+        match fs::remove_file(self.path()) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Whether anything was changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Followed {
+    Moved,
+    Unchanged,
+}
+
+/// Moves comments along with files that got another entry in the list: when they
+/// are staged, unstaged or renamed. Those on files that left it stay as they are.
+///
+/// A comment stays with the part of a file it is about: once it is on the staged
+/// part, new unstaged changes don't take it along.
+pub fn follow_files<'a>(
+    subjects: impl IntoIterator<Item = &'a mut Subject>,
+    state: &GitState,
+) -> Followed {
+    let mut subjects: Vec<&mut Subject> = subjects.into_iter().collect();
+    let before: Vec<Subject> = subjects.iter().map(|s| (**s).clone()).collect();
+    for subject in &mut subjects {
+        subject.follow_file(state);
+    }
+    // Only the files with comments: there can be very many others.
+    let commented: HashSet<FileId> = subjects.iter().map(|s| s.file.clone()).collect();
+    for id in &commented {
+        if let Some(file) = state.shown_file(id)
+            && let Some(other) = state.other_part(file)
+        {
+            follow_lines(&mut subjects, file, other, state);
+        }
+    }
+    if subjects
+        .iter()
+        .zip(&before)
+        .all(|(now, then)| **now == *then)
+    {
+        Followed::Unchanged
+    } else {
+        Followed::Moved
+    }
+}
+
+/// Moves those whose line went from one part of a partially staged file,
+/// `file`, to the `other`.
+fn follow_lines(
+    subjects: &mut [&mut Subject],
+    file: &ChangedFile,
+    other: &ChangedFile,
+    state: &GitState,
+) {
+    let has_moved = |subject: &Subject| match subject.anchor.at {
+        // Only the part that removes a line has it.
+        LineAt::Removed { .. } => true,
+        // Unstaged. The other way around, the line was edited since it was
+        // staged, and the comment is about the line that is gone.
+        LineAt::New(_) => file.section() == Section::Staged,
+    };
+    let mut lost: Vec<&mut Subject> = subjects
+        .iter_mut()
+        .map(|subject| &mut **subject)
+        .filter(|subject| subject.file == file.id() && has_moved(subject))
+        .collect();
+    // Each part is read once for all of them: that runs git.
+    retain_by_fit(&mut lost, file, Fit::Changed);
+    retain_by_fit(&mut lost, other, Fit::Same);
+    for subject in lost {
+        subject.move_to(other, state);
+    }
+}
+
+/// Keeps those whose line fits `file`'s diff like `wanted`.
+fn retain_by_fit(subjects: &mut Vec<&mut Subject>, file: &ChangedFile, wanted: Fit) {
+    if subjects.is_empty() {
+        return;
+    }
+    let places = diff::place_all(file, subjects.iter().map(|s| &s.anchor));
+    let mut fits = places.into_iter().map(|place| place.fit);
+    subjects.retain(|_| fits.next().expect("each has a place") == wanted);
+}
+
+/// The comments on one entry of the list.
+pub fn on_file<'a>(comments: &'a [Comment], file: &FileId) -> impl Iterator<Item = &'a Comment> {
+    comments.iter().filter(move |c| c.subject.file == *file)
+}
+
+// ---------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------
+
+/// `1 comment`, `2 comments`.
+pub fn count_label(n: usize) -> String {
+    format!("{n} comment{}", if n == 1 { "" } else { "s" })
+}
+
+/// All comments as markdown, in the order of the file list and the diff, each
+/// with the place its line is at now. Last come those on files that are no
+/// longer in the list, with the place they were at. The comments must be up to
+/// date with `state`, see [`follow_files`].
+pub fn to_markdown(comments: &[Comment], state: &GitState) -> String {
+    let mut entries = Vec::new();
+    for file in &state.files {
+        let here: Vec<&Comment> = on_file(comments, &file.id()).collect();
+        if here.is_empty() {
+            continue;
+        }
+        let places = diff::place_all(file, here.iter().map(|c| &c.subject.anchor));
+        entries.extend(file_entries(here, places, file));
+    }
+    for comment in comments {
+        if state.shown_file(&comment.subject.file).is_none() {
+            let gone = "no longer in the diff".to_string();
+            entries.push(entry(
+                comment,
+                comment.subject.anchor.at.new_line(),
+                &[gone],
+            ));
+        }
+    }
+    entries.join("\n")
+}
+
+/// The entries of one file's comments, in the order of its diff.
+fn file_entries(
+    comments: Vec<&Comment>,
+    places: Vec<Placement>,
+    file: &ChangedFile,
+) -> Vec<String> {
+    let mut in_order: Vec<_> = comments.into_iter().zip(places).collect();
+    in_order.sort_by(|(_, a), (_, b)| a.at.cmp_in_diff(b.at));
+    in_order
+        .into_iter()
+        .map(|(comment, place)| placed_entry(comment, place, file))
+        .collect()
+}
+
+/// The entry of a comment in `file`'s diff, with what a reader must know about
+/// its line besides the number.
+fn placed_entry(comment: &Comment, place: Placement, file: &ChangedFile) -> String {
+    let mut notes = Vec::new();
+    if file.section() == Section::Staged {
+        notes.push("staged".to_string());
+    }
+    let has_changed = place.fit == Fit::Changed;
+    if file.is_deleted() {
+        // There is nothing to look at but the number the line had.
+        notes.push("the file is deleted".to_string());
+        let at = if has_changed {
+            comment.subject.anchor.at
+        } else {
+            place.at
+        };
+        return entry(comment, at.number(), &notes);
+    }
+    let number = match place.at {
+        LineAt::Removed { old, above } => {
+            notes.push(format!("removed from above this line, was line {old}"));
+            above
+        }
+        LineAt::New(number) => number,
+    };
+    if has_changed {
+        notes.push("line changed since the comment".to_string());
+    }
+    entry(comment, number, &notes)
+}
+
+fn entry(comment: &Comment, line: usize, notes: &[String]) -> String {
+    let mut out = format!("## {}:{line}", comment.subject.file.path);
+    if !notes.is_empty() {
+        let _ = write!(out, " ({})", notes.join(", "));
+    }
+    let code = comment.subject.anchor.snippet.line();
+    let fence = fence_for(code);
+    let _ = write!(out, "\n\n{fence}\n{code}\n{fence}\n\n{}\n", comment.text);
+    out
+}
+
+/// A code fence longer than any run of backticks in `code`.
+fn fence_for(code: &str) -> String {
+    let longest = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    "`".repeat((longest + 1).max(3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snippet::Snippet;
+    use crate::testing::TempDir;
+    use crate::{Change, Edit, EditKind, LineCounts};
+
+    fn id(path: &str, section: Section) -> FileId {
+        FileId {
+            path: path.into(),
+            section,
+        }
+    }
+
+    fn comment(text: &str) -> Comment {
+        comment_on("let x = 1;", text)
+    }
+
+    fn comment_on(code: &str, text: &str) -> Comment {
+        Comment {
+            id: CommentId::random(),
+            subject: Subject {
+                file: id("a.rs", Section::Unstaged),
+                committed_as: "a.rs".into(),
+                anchor: Anchor {
+                    at: LineAt::New(3),
+                    snippet: Snippet::of(1, &[code]),
+                },
+            },
+            text: text.into(),
+        }
+    }
+
+    fn boxed(remark: Remark, columns: usize) -> Vec<String> {
+        let placed = PlacedRemark {
+            remark,
+            placement: Placement {
+                at: LineAt::New(3),
+                fit: Fit::Same,
+            },
+        };
+        box_lines(&placed, RowState::Plain, columns)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn input_edits_at_the_caret() {
+        let mut input = Input::default();
+        input.insert("aåb");
+        input.left();
+        input.backspace();
+        assert_eq!((input.text.as_str(), input.caret), ("ab", 1));
+        input.delete();
+        input.delete();
+        assert_eq!(input.text, "a");
+        input.insert("\tx\r\ny\u{1b}\rz");
+        assert_eq!(input.text, "a    x\ny\nz");
+        input.left();
+        input.left();
+        input.home();
+        input.insert("<");
+        input.end();
+        input.insert(">");
+        assert_eq!(input.text, "a    x\n<y>\nz");
+    }
+
+    #[test]
+    fn box_rows_are_equally_wide() {
+        let text = "a comment that is long enough to wrap, 你好 👨‍👩‍👧 ⚠️\nand a second line";
+        for columns in [20, 31, 60, 200] {
+            let rows = boxed(Remark::Comment(comment(text)), columns);
+            let widths: Vec<usize> = rows.iter().map(|r| Line::raw(r.as_str()).width()).collect();
+            assert!(widths.iter().all(|w| *w == widths[0]), "{rows:#?}");
+            assert!(widths[0] <= columns, "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn draft_box_has_a_row_for_the_caret() {
+        let mut draft = Draft::edit(&comment(""));
+        assert_eq!(caret_row(&draft, 20), 1);
+        draft.input.insert("one two three\n");
+        // 12 columns of text: "one two " / "three" / "".
+        assert_eq!(caret_row(&draft, 20), 3);
+        assert_eq!(boxed(Remark::Draft(Box::new(draft)), 20).len(), 5);
+    }
+
+    #[test]
+    fn draft_becomes_a_comment() {
+        let old = comment("old");
+        let mut draft = Draft::edit(&old);
+        draft.input.insert(" and new \n");
+        let new = draft.finish().unwrap();
+        assert_eq!(new.text, "old and new");
+        assert_eq!((new.id, &new.subject), (old.id, &old.subject));
+
+        let mut empty = Draft::new(old.subject);
+        empty.input.insert("  \n");
+        assert_eq!(empty.finish(), None);
+    }
+
+    #[test]
+    fn store_adds_replaces_and_removes() {
+        let dir = TempDir::new("store");
+        let store = Store::new(dir.path());
+        assert_eq!(store.load().unwrap(), vec![]);
+        let (a, b, c) = (comment("a"), comment("b"), comment("c"));
+        // Two that are equal but for their id.
+        let twin = Comment {
+            id: CommentId::random(),
+            ..a.clone()
+        };
+        for new in [&a, &twin, &b] {
+            store.put(new.clone()).unwrap();
+        }
+        let edited = Comment {
+            text: "edited".into(),
+            ..twin.clone()
+        };
+        store.put(edited.clone()).unwrap();
+        let all = vec![a.clone(), edited, b.clone()];
+        assert_eq!(store.load().unwrap(), all);
+        store.put(twin.clone()).unwrap();
+        store.remove(twin.id).unwrap();
+        store.remove(twin.id).unwrap();
+        assert_eq!(store.load().unwrap(), vec![a, b]);
+
+        // An unreadable file is reported and left alone, until cleared.
+        fs::write(store.path(), "not json").unwrap();
+        assert!(store.put(c).is_err());
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), "not json");
+        store.clear().unwrap();
+        store.clear().unwrap();
+        assert_eq!(store.load().unwrap(), vec![]);
+    }
+
+    #[test]
+    fn caret_moves_over_whole_graphemes() {
+        let mut input = Input::default();
+        input.insert("a👨‍👩‍👧b");
+        input.left();
+        input.backspace();
+        assert_eq!((input.text.as_str(), input.caret), ("ab", 1));
+    }
+
+    #[test]
+    fn markdown_entry_quotes_the_code() {
+        let c = comment_on("/// ```", "why?");
+        let removed = Placement {
+            at: LineAt::Removed { old: 9, above: 7 },
+            fit: Fit::Same,
+        };
+        let staged = changed_file("a.rs", EditKind::Modified, Change::Staged);
+        assert_eq!(
+            placed_entry(&c, removed, &staged),
+            "## a.rs:7 (staged, removed from above this line, was line 9)\n\n\
+             ````\n/// ```\n````\n\nwhy?\n"
+        );
+        // A deleted file has no line 7 to look at.
+        let deleted = changed_file("a.rs", EditKind::Deleted, Change::Unstaged);
+        let text = placed_entry(&c, removed, &deleted);
+        assert!(text.starts_with("## a.rs:9 (the file is deleted)\n"));
+        // The comment was on line 3, which was not removed then.
+        let gone = Placement {
+            at: LineAt::New(1),
+            fit: Fit::Changed,
+        };
+        let text = placed_entry(&c, gone, &deleted);
+        assert!(text.starts_with("## a.rs:3 (the file is deleted)\n"));
+    }
+
+    #[test]
+    fn entries_are_in_the_order_of_the_diff() {
+        let place = |at| Placement { at, fit: Fit::Same };
+        let removed = |old| place(LineAt::Removed { old, above: 1 });
+        let comments = [
+            comment("second line"),
+            comment("removed 30"),
+            comment("removed 2"),
+            comment("first line"),
+        ];
+        let places = vec![
+            place(LineAt::New(2)),
+            removed(30),
+            removed(2),
+            place(LineAt::New(1)),
+        ];
+        let file = changed_file("a.rs", EditKind::Modified, Change::Unstaged);
+        let entries = file_entries(comments.iter().collect(), places, &file);
+        let texts: Vec<&str> = entries.iter().filter_map(|e| e.lines().last()).collect();
+        let expected = ["removed 2", "removed 30", "first line", "second line"];
+        assert_eq!(texts, expected);
+    }
+
+    fn changed_file(path: &str, kind: EditKind, change: fn(Edit) -> Change) -> ChangedFile {
+        let lines = LineCounts::default();
+        ChangedFile {
+            path: path.into(),
+            change: change(Edit { kind, lines }),
+        }
+    }
+
+    #[test]
+    fn comments_follow_their_file() {
+        use EditKind::Modified;
+        use Followed::{Moved, Unchanged};
+        use Section::{Staged, Unstaged};
+        let mut comments = [comment("c")];
+        let unstaged = || changed_file("a.rs", Modified, Change::Unstaged);
+        let staged = || changed_file("a.rs", Modified, Change::Staged);
+        let renamed = |path| {
+            let from = "a.rs".into();
+            changed_file(path, EditKind::Renamed { from }, Change::Staged)
+        };
+        let mut check = |files, followed, path, section| {
+            let subjects = comments.iter_mut().map(|c| &mut c.subject);
+            assert_eq!(follow_files(subjects, &GitState { files }), followed);
+            assert_eq!(comments[0].subject.file, id(path, section));
+        };
+        // Partially staged: stays with the part it is about.
+        check(vec![staged(), unstaged()], Unchanged, "a.rs", Unstaged);
+        // Then all of it is staged, and edited again.
+        check(vec![staged()], Moved, "a.rs", Staged);
+        check(vec![staged(), unstaged()], Unchanged, "a.rs", Staged);
+        // Gone, then back under another name, and another, then that is undone.
+        check(vec![], Unchanged, "a.rs", Staged);
+        check(vec![renamed("c.rs")], Moved, "c.rs", Staged);
+        check(vec![renamed("b.rs")], Moved, "b.rs", Staged);
+        check(vec![], Unchanged, "b.rs", Staged);
+        check(vec![unstaged()], Moved, "a.rs", Unstaged);
+    }
+
+    #[test]
+    fn unchanged_file_has_its_own_name_in_the_last_commit() {
+        // Renamed from a.rs, and that was committed.
+        let dir = TempDir::new("committed-name");
+        let path = dir.path().join("b.rs");
+        fs::write(&path, "").unwrap();
+        let mut subject = comment("c").subject;
+        subject.file.path = path.to_str().unwrap().into();
+        let state = |files| GitState { files };
+        let follow = |subject: &mut Subject, state| follow_files([subject], &state);
+        assert_eq!(follow(&mut subject, state(vec![])), Followed::Moved);
+        assert_eq!(follow(&mut subject, state(vec![])), Followed::Unchanged);
+
+        // On a branch without that commit.
+        fs::remove_file(&path).unwrap();
+        let old_name = changed_file("a.rs", EditKind::Modified, Change::Unstaged);
+        let there = state(vec![old_name]);
+        assert_eq!(follow(&mut subject, there), Followed::Unchanged);
+    }
+
+    #[test]
+    fn comment_stays_put_if_neither_part_has_its_line() {
+        // Or it would go back and forth, and be saved again each time.
+        let part = |change| changed_file("a.rs", EditKind::Modified, change);
+        let state = GitState {
+            files: vec![part(Change::Staged), part(Change::Unstaged)],
+        };
+        let mut lost = comment("c").subject;
+        lost.anchor.at = LineAt::Removed { old: 3, above: 3 };
+        assert_eq!(follow_files([&mut lost], &state), Followed::Unchanged);
+    }
+
+    #[test]
+    fn comments_on_files_that_left_the_list_are_exported() {
+        let text = to_markdown(&[comment("still here")], &GitState::default());
+        assert!(text.starts_with("## a.rs:3 (no longer in the diff)\n"));
+        assert!(text.contains("still here"));
+    }
+}
